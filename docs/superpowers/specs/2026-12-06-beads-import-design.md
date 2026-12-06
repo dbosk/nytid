@@ -14,15 +14,18 @@ see what is open.  nytid is the overview and the launcher.  Each project's
 
 ## Goals
 
-- The existing `nytid todo import` also imports beads (user decision: no
-  separate command, and a source prefix):
-  - `nytid todo import` with **no argument**: the beads of cwd's project.
-    If `bd` finds no workspace, it errors with a hint to give `owner/repo`
-    for GitHub.
-  - `nytid todo import beads:DIR`: the beads of the project containing `DIR`.
-    `beads:` alone means cwd, and `~` is expanded.
-  - `nytid todo import owner/repo`: GitHub, unchanged.  Existing usage keeps
-    working.
+- `nytid todo import` becomes a command group with one subcommand per
+  source (user decision, which replaced a source prefix, which in turn
+  replaced a separate `import-beads` command):
+  - `nytid todo import gh owner/repo [--number …]`: GitHub, as today.
+  - `nytid todo import bd [DIR]`: the beads of the project containing `DIR`
+    (default: cwd).  If `bd` finds no workspace, it errors.
+  - **Clean break** (user decision): the old `nytid todo import owner/repo`
+    form is removed and fails with Click's “No such command”.  Every
+    use is updated: the tests, the `todo.nw` docstrings and prose, the
+    `init.nw` examples, and the `document-issues` skill
+    (`~/.claude/skills/document-issues/SKILL.md:135`).  `import` with no
+    subcommand prints help.
 
   It imports the open **top-level** beads, and each becomes one todo.
 - Each imported todo links to its bead (`beads: {project, id}`), and its `wd`
@@ -130,24 +133,19 @@ unsuitable).  The actionable filter above is two named constants
 (`BEADS_ACTIONABLE_STATUSES` and `BEADS_ACTIONABLE_TYPES`), explained in the
 prose.
 
-**Beads in `import`.**  `import_github`'s `repo` argument
-(`todo.nw:37433`) becomes an optional `source: str | None = None`.  Right
-after option parsing, a small chunk `<<dispatch the import source>>`
-decides: `None` or a `beads:` prefix goes to the beads path, and anything
-else to the unchanged GitHub path (`require_gh()` moves inside that branch).
-The beads path refuses `--number`, `--type` and `--github-labels` with an
-error.  Splitting the beads path into a helper function
-(`import_beads(project, …)`) keeps the command body readable.  The command
-name `import_github` and its docstring/examples are updated to name both
-sources.  The repo autocompletion (`complete_known_repos`) also offers
-`beads:` and the known beads projects.  The placement and metadata options
-are shared (`<<import metadata options>>`: `--parent`, `--top-level`,
-`--deadline`, `--estimate`, `--command`, `--worktree`, `--discovered-from`,
-…, plus `--label`, `--skip-priority`, `--who`), and so are these chunks:
-`<<resolve import parent and inherited metadata>>`, `<<resolve the import's
-[[discovered_from]]>>`, `<<commit the imported todos under the lock>>`.
-Existing tests that call `import owner/repo` must pass unchanged.  That
-proves GitHub behaviour is intact.
+**The `import` group.**  `import_github` (`todo.nw:37432`) becomes the
+`gh` command of a Typer sub-app `import_cli` (`no_args_is_help=True`),
+which is registered on the todo `cli` as `import`.  Its options are
+unchanged, so `--number`, `--type` and `--github-labels` exist only on
+`gh`.  The new `bd` command takes `directory: str = "."` and includes the
+same `<<import metadata options>>` chunk, plus `--label`,
+`--skip-priority` and `--who`.  noweb includes the chunk in both
+signatures, so nothing is duplicated.  Both commands share these chunks:
+`<<resolve import parent and inherited metadata>>`, `<<resolve the
+import's [[discovered_from]]>>`, and `<<commit the imported todos under
+the lock>>`, whose dedup moves from `github_key` to a source-neutral
+`import_key`.  The age spread is factored so that both can use it.
+
 Duplicates are detected by `(project, id)`.  Each item gets a label naming
 the project (its prefix or directory name; builder's call), as GitHub items
 carry their repo label.  `wd` defaults to the project root unless `--wd` is
@@ -193,9 +191,9 @@ list integrations.
 3. Unit tests (red first) cover: the parser (array and envelope); top-bead
    selection (children, closed, deferred, pinned and non-task types
    excluded); project root from `bd where` (from a subdirectory too, and an
-   error when there is no workspace); source dispatch (no argument → beads in
-   cwd, `beads:DIR`, `beads:`, `owner/repo` → GitHub, GitHub-only options
-   refused with beads); import creates items with link, wd and label;
+   error when there is no workspace); the `import` group (`import bd`
+   with and without DIR, `import gh owner/repo` behaving as before, the
+   bare old form failing, `import` alone printing help); import creates items with link, wd and label;
    re-import skips duplicates; `done` calls `bd close` with the right
    cwd, and on failure sets `close_pending`; sync applies each row of the
    table (including reopening and the retry clearing the flag), and warns on a

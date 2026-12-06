@@ -11,9 +11,10 @@ a beads project.  `done`/`sync` keep each todo and its bead in step.
 **Architecture:** This follows the existing `gh` pattern in
 `src/nytid/cli/todo.nw`: small helpers shell out to `bd … --json` with
 `cwd` set to the project.  A `beads: {project, id[, close_pending]}` link
-sits beside `github`.  `import_github` gets a source dispatch (no argument
-or `beads:DIR` means beads, otherwise `owner/repo`).  The GitHub path is
-untouched, apart from sharing the dedup key and the priority spread.
+sits beside `github`.  `import` becomes a command group: `import gh
+owner/repo` (today's command, moved) and `import bd [DIR]` (new).  The old
+bare form is a clean break.  The GitHub logic is untouched, apart from
+sharing the dedup key and the priority spread.
 
 **Tech Stack:** Python 3.10+, Typer, noweb (literate `.nw`), pytest,
 the `bd` CLI (beads 1.3.x).
@@ -22,8 +23,10 @@ the `bd` CLI (beads 1.3.x).
 
 ## Global Constraints
 
-- Edit only `src/nytid/cli/todo.nw` (plus README/abstract/description in
-  Task 6).  Never edit or commit the generated `todo.py`, `todo.tex` or
+- Edit `src/nytid/cli/todo.nw`; `src/nytid/cli/init.nw` (its `nytid todo
+  import` examples become `import gh`); README/abstract/description in Task
+  6; and `~/.claude/skills/document-issues/SKILL.md` (load
+  `skill-management` and commit in the skills repo).  Never edit or commit the generated `todo.py`, `todo.tex` or
   `tests/test_clitodo.py`.
 - Tests go in `<<test functions>>` chunks placed after the code they
   verify.  Regenerate with `make -C src/nytid all && make -C tests all`,
@@ -56,8 +59,9 @@ the `bd` CLI (beads 1.3.x).
 3. **`bd` exits non-zero with plain-text stderr** (for example the Dolt
    single-writer lock).  The warning quotes stderr, and `close_pending` is
    set.  → test in Task 4.
-4. **`todo import` with no argument outside any beads project.**  The error
-   hints at `owner/repo`, and nothing calls `gh`.  → test in Task 3.
+4. **`todo import bd` outside any beads project, or with a DIR that
+   doesn't exist.**  It exits 1 with `Error: no beads project found from
+   {dir}`, and there's no traceback.  → test in Task 3.
 5. **`bd export` output with a `{"_schema":…}` header, `_type: "memory"`
    records or blank lines.**  The parser keeps issue records only.  → test
    in Task 2.
@@ -225,81 +229,107 @@ def test_require_bd_exits_when_missing():
   then revert.
 - [ ] **Step 5:** Commit: `Add bd helpers for reading and closing beads`.
 
-### Task 3: Beads as an `import` source
+### Task 3: `import` as a group with `gh` and `bd`
 
-**Files:** Modify `src/nytid/cli/todo.nw`: `import_repo_arg` (~37411),
-`import_github` (~37432), `<<compute age-based priorities>>`, `<<commit
-the imported todos under the lock>>` (~37851), and a new
-`\subsubsection` or paragraph group for the beads path.
+**Files:** Modify `src/nytid/cli/todo.nw`: `<<import command>>`
+(~37431, today's `import_github`), `<<compute age-based priorities>>`,
+`<<commit the imported todos under the lock>>` (~37851), the 20 test
+invocations `["import", "owner/repo", …]` and the prose and docstring
+mentions of `todo import` (47 lines; keep the ones that are about
+importing in general).  Also modify `src/nytid/cli/init.nw` (the examples
+at ~2980–3052) and `~/.claude/skills/document-issues/SKILL.md:135`.
 
 **Consumes:** Task 1's field and Task 2's helpers.  **Produces:**
+- `import_cli = typer.Typer(no_args_is_help=True, help="Import work items
+  from GitHub (gh) or beads (bd).")`, registered with
+  `cli.add_typer(import_cli, name="import")`.
+- `@import_cli.command(name="gh") def import_github(...)`: today's
+  function with its signature and body unchanged.  Docstring examples
+  become `nytid todo import gh …`.
+- `@import_cli.command(name="bd") def import_beads(directory: str = ".",
+  <<import metadata options>>, label, skip_priority, who)`.  `directory`
+  has help "Directory inside the beads project (default: current)" and
+  `~` is expanded.  The body runs `require_bd()`, then `project =
+  bd_project_root(directory)`, which on None (or `OSError`) prints `Error:
+  no beads project found from {directory}` and exits 1.  It then reuses
+  the parent and discovered-from chunks, the beads creation, the shared
+  commit chunk, and the receipts.
 - `import_key(item) -> tuple | None`: `("github", *github_key(item))`,
   `("beads", *beads_key(item))`, or None.  The commit chunk's `stored`
   dict and its lookups use it, in place of `github_key`.
 - The age spread is factored into `<<spread priorities over the ranked
   batch>>`.  It consumes `ranked`, a list of keys ordered from least to
   most important, and produces `priorities: dict[key, float | None]`.
-  GitHub builds `ranked` from `createdAt`, unchanged in behaviour.  Beads
-  orders by `(-priority, created_at)`, so P0 and newer items rank highest.
-- Source dispatch: `source: str | None = None` (help: "GitHub owner/repo,
-  or beads:DIR; omit for the beads project in the current directory").
-  `None` → `beads_dir = "."`; `source.startswith("beads:")` →
-  `beads_dir = source[6:] or "."`, with `~` expanded; otherwise
-  `repo = source`, and the existing path with `require_gh()` runs.
-- Beads path: `require_bd()`, then `project = bd_project_root(beads_dir)`.
-  When it is None: `Error: no beads project found from {beads_dir}; for
-  GitHub issues, give owner/repo` and exit 1.  With `--number`, a `--type`
-  other than `all`, or `--github-labels`: `Error: --number, --type and
-  --github-labels apply only to GitHub imports` and exit 1.
-- Each new todo has: `title`, `labels = inherited + [basename(project)]
-  + label`, `created` from `created_at` (converted to local ISO time the
-  way `github_time` does), `wd = resolved_wd or project`, `beads =
-  {"project": project, "id": id}`, status `pending`, and the same
-  parent/deadline/estimate/env/command/discovered-from handling as GitHub.
+  GitHub builds `ranked` from `createdAt`, with unchanged behaviour.
+  Beads orders by `(-priority, created_at)`, so P0 and newer items rank
+  highest.
+- Each new beads todo has: `title`; `labels = inherited +
+  [basename(project)] + label`; `created` from `created_at`, converted to
+  local ISO time the way `github_time` does; `wd = resolved_wd or project`;
+  `beads = {"project": project, "id": id}`; status `pending`; and the same
+  deadline/estimate/env/command handling as GitHub.
 - Receipts: imported `["ID", "Title", "Bead"]`, skipped `["Local",
   "Title", "Bead"]`, and then `Imported N items.`
 
-- [ ] **Step 1: Write the failing tests.**  Patch `subprocess.run` with a
-  side effect that returns the recorded `where`/`export` output by `args`,
-  and patch `binary_search_priority` → `4.0`, as the existing import tests
-  do:
+- [ ] **Step 1: Move the GitHub command first (a refactor commit).**  Turn
+  `import` into the group, make the existing command `gh`, and change the
+  20 test invocations to `["import", "gh", "owner/repo", …]`.  Add:
 
 ```python
-def test_import_without_source_imports_cwd_beads(temp_todo_dir): ...
-  # runner.invoke(cli, ["import", "--top-level"]) → two todos (E, T),
-  # each .beads == {"project": PROJECT, "id": ...}, .wd == PROJECT,
-  # basename(PROJECT) in .labels; every bd call had cwd under PROJECT
+def test_import_bare_repo_form_is_gone(temp_todo_dir):
+  result = runner.invoke(cli, ["import", "owner/repo"])
+  assert result.exit_code == 2
+  assert "No such command" in result.output
 
-def test_import_beads_prefix_uses_given_dir(temp_todo_dir): ...
-  # ["import", "beads:/some/dir"] → bd where ran with cwd="/some/dir"
-
-def test_import_beads_twice_skips_duplicates(temp_todo_dir): ...
-  # second run: "Skipped 2 already imported.", no new todos
-
-def test_import_beads_rejects_github_options(temp_todo_dir): ...
-  # ["import", "--number", "3"] → exit 1, message above, no subprocess
-
-def test_import_outside_beads_project_hints_github(temp_todo_dir): ...
-  # where reports no workspace → exit 1, "give owner/repo", gh never called
-
-def test_import_beads_skip_priority_orders_by_bead_priority(...): ...
-  # P0 bead gets a higher nytid priority than a P2 bead
-
-def test_import_beads_without_bd_exits(temp_todo_dir): ...
-  # shutil.which → None → exit 1 "bd not found"
+def test_import_without_subcommand_shows_help(temp_todo_dir):
+  result = runner.invoke(cli, ["import"])
+  assert "gh" in result.output and "bd" in result.output
 ```
 
-- [ ] **Step 2:** Regenerate and run with `-k import`.  The new tests FAIL,
-  and every existing GitHub import test still PASSES.
-- [ ] **Step 3:** Implement the dispatch, the `import_key` change in the
-  commit chunk, the factored spread, and the beads creation and receipts.
-  Update the docstring examples: add `nytid todo import` and `nytid todo
-  import beads:~/devel/foo`.  The prose explains the prefix choice: a bare
-  argument stays GitHub, and leaving it out means beads, because a beads
-  project is found from the working directory.
-- [ ] **Step 4:** Run the whole of `test_clitodo.py`.  Expect it all to
-  PASS.
-- [ ] **Step 5:** Commit: `Import top-level beads through todo import`.
+  Regenerate.  Run the whole of `test_clitodo.py`, and all of it PASSES.
+  Update the `init.nw` examples and the prose, then commit `Move GitHub
+  import to todo import gh`.  Update the document-issues skill and commit
+  that in `~/.claude/skills`.
+- [ ] **Step 2: Write the failing beads tests.**  Patch `subprocess.run`
+  with a side effect that returns the recorded `where`/`export` output by
+  `args`, and patch `binary_search_priority` → `4.0`:
+
+```python
+def test_import_bd_imports_cwd_project(temp_todo_dir): ...
+  # ["import", "bd", "--top-level"] → two todos (E, T), each
+  # .beads == {"project": PROJECT, "id": ...}, .wd == PROJECT,
+  # basename(PROJECT) in .labels; bd where ran with cwd "."
+
+def test_import_bd_uses_given_dir(temp_todo_dir): ...
+  # ["import", "bd", "/some/dir"] → bd where ran with cwd="/some/dir"
+
+def test_import_bd_twice_skips_duplicates(temp_todo_dir): ...
+  # second run: "Skipped 2 already imported.", no new todos
+
+def test_import_bd_outside_project_errors(temp_todo_dir): ...
+  # where reports no workspace → exit 1, "no beads project found"
+
+def test_import_bd_missing_dir_errors(temp_todo_dir): ...
+  # subprocess.run raises FileNotFoundError → exit 1, same message
+
+def test_import_bd_skip_priority_orders_by_bead_priority(...): ...
+  # P0 bead gets a higher nytid priority than a P2 bead
+
+def test_import_bd_without_bd_exits(temp_todo_dir): ...
+  # shutil.which → None → exit 1 "bd not found"
+
+def test_import_bd_help_has_no_github_options(): ...
+  # "--number" not in runner.invoke(cli, ["import", "bd", "--help"]).output
+```
+
+- [ ] **Step 3:** Regenerate and run with `-k import_bd`.  Expect FAIL.
+- [ ] **Step 4:** Implement `import_key`, the factored spread, and
+  `import_beads` with its creation and receipt chunks.  The prose explains
+  the split: one subcommand per source, so each shows only its own options.
+  A beads project is found from a directory, the way `git` finds a
+  repository, so `DIR` is optional.
+- [ ] **Step 5:** Run the whole of `test_clitodo.py`.  Expect it all to
+  PASS.  Commit: `Import top-level beads with todo import bd`.
 
 ### Task 4: `done` closes the bead
 
@@ -397,9 +427,9 @@ the last three only if they list integrations (GitHub, Canvas…).
   integrations.
 - [ ] **Step 4:** Run `cd tests && make test`.  The whole suite must pass
   (report the counts).  Run `poetry run nytid todo import --help`, and the
-  help must show the `beads:` form.
+  help must list `gh` and `bd`.
 - [ ] **Step 5:** Run a manual end-to-end test with
-  `NYTID_HOME=<scratchpad>/home` in `<scratchpad>/beadsproj`: `import`,
+  `NYTID_HOME=<scratchpad>/home` in `<scratchpad>/beadsproj`: `import bd`,
   `list`, `done`, then reopen in `bd` and `sync`.  Paste the outputs into
   the PR.
 - [ ] **Step 6:** Clean doc build in the background: `make -C doc clean all
