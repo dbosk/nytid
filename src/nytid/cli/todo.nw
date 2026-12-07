@@ -518,8 +518,10 @@ contains the project's [[.beads]] workspace.  The path is part of the
 link, not decoration: [[bd]] finds its database from the directory
 it runs in, so every call nytid makes about the bead must run there,
 and a bead ID alone does not say where that is.  A third key,
-[[close_pending]], appears only while closing the bead from nytid has
-failed and is still to be retried.  The field comes last among the
+[[seen_closed]], records that nytid has seen the bead closed, having
+closed it itself or found it closed; it is how [[sync]] tells a bead
+reopened in the project from one that was never closed
+(\cref{sec:todo-beads-sync}).  The field comes last among the
 stored fields so that the delimited exports, whose columns follow this
 order (\cref{sec:todo-ls-record}), gain a column at the end rather
 than shifting every column after [[github]].
@@ -30014,6 +30016,7 @@ def done(
 
     <<stop tracking if active>>
     <<close github issue>>
+    <<close beads issue>>
     auto_complete_parent(item, todos, who=who)
     release_context_ancestors(item, session_worker(item))
 @
@@ -31249,6 +31252,48 @@ if item.github:
         )
 @
 
+A todo linked to a bead closes the bead in the same way, running
+[[bd]] in the bead's project (\cref{sec:todo-beads}).  [[bd]] may
+refuse: it will not close an epic whose children are open, or a bead
+that an open bead blocks, and nytid does not override that from outside
+the project.  The refusal, or a project that has moved, is reported as
+a warning with [[bd]]'s reason, and the todo stays done; [[sync]] tries
+the bead again later (\cref{sec:todo-beads-sync}).
+
+A successful close is also recorded in the link as [[seen_closed]].
+[[sync]] needs that to read an open bead correctly: a done todo whose
+bead is open again was reopened in the project if nytid has seen the
+bead closed, and has simply not been closed yet otherwise.  The todo
+was already stored as done when the bead is closed, so the flag is a
+small write of its own, made under the lock to the stored item.
+
+<<close beads issue>>=
+if item.beads:
+    bead = item.beads["id"]
+    try:
+        bd_close(item.beads["project"], bead)
+    except (BdError, OSError) as error:
+        typer.echo(
+            f"  Warning: could not close bead {bead}: {error}",
+            err=True,
+        )
+    else:
+        record_bead_seen_closed(item.id)
+        typer.echo(
+            f"  Closed bead {bead} in {item.beads['project']}"
+        )
+<<helpers>>=
+def record_bead_seen_closed(todo_id):
+    """Record in the stored todo `todo_id` that its bead is closed."""
+    def mark(next_id, todos, stack):
+        for todo in todos:
+            if todo.id == todo_id and todo.beads:
+                todo.beads = {**todo.beads, "seen_closed": "true"}
+        return next_id, todos, stack
+
+    mutate_todo_state(mark)
+@
+
 Let's verify that completing a GitHub-linked todo also closes the
 issue on GitHub:
 
@@ -31284,6 +31329,70 @@ def test_done_closes_github_issue(temp_todo_dir):
             if "close" in c[0][0]
         ]
         assert len(close_call) >= 1
+@
+
+A beads-linked todo closes its bead the same way, in the bead's own
+project, and remembers that it did:
+
+<<test functions>>=
+@needs_bd
+def test_done_closes_the_bead(temp_todo_dir, beads_project):
+  """Completing a beads-linked todo closes the bead."""
+  project, ids = beads_project
+  save_todos(2, [
+    TodoItem(
+      id=1, title="Standalone", created="2026-02-20T10:00:00",
+      beads={"project": str(project), "id": ids["Standalone"]},
+    ),
+  ])
+  result = runner.invoke(cli, ["done", "1"])
+  assert result.exit_code == 0, result.output
+  assert f"Closed bead {ids['Standalone']}" in result.output
+  beads = {i["id"]: i for i in bd_issues(project)}
+  assert beads[ids["Standalone"]]["status"] == "closed"
+  _, todos = load_todos()
+  assert todos[0].beads["seen_closed"] == "true"
+@
+
+When [[bd]] refuses---here because the epic's children are still
+open---the todo is done all the same, the user is told why the bead is
+not, and the link does not claim that the bead was closed:
+
+<<test functions>>=
+@needs_bd
+def test_done_leaves_a_refused_bead_open(temp_todo_dir, beads_project):
+  """bd's refusal is a warning; the todo is done, the bead open."""
+  project, ids = beads_project
+  save_todos(2, [
+    TodoItem(
+      id=1, title="Epic", created="2026-02-20T10:00:00",
+      beads={"project": str(project), "id": ids["Epic"]},
+    ),
+  ])
+  result = runner.invoke(cli, ["done", "1"])
+  assert result.exit_code == 0, result.output
+  assert "could not close bead" in result.output
+  assert "open child" in result.output
+  beads = {i["id"]: i for i in bd_issues(project)}
+  assert beads[ids["Epic"]]["status"] == "open"
+  _, todos = load_todos()
+  assert todos[0].status == "done"
+  assert "seen_closed" not in todos[0].beads
+
+
+def test_done_survives_a_missing_project(temp_todo_dir, tmp_path):
+  """A project that is gone is a warning, not a failed done."""
+  save_todos(2, [
+    TodoItem(
+      id=1, title="Moved away", created="2026-02-20T10:00:00",
+      beads={"project": str(tmp_path / "gone"), "id": "demo-x"},
+    ),
+  ])
+  result = runner.invoke(cli, ["done", "1"])
+  assert result.exit_code == 0, result.output
+  assert "could not close bead demo-x" in result.output
+  _, todos = load_todos()
+  assert todos[0].status == "done"
 @
 
 \subsection{The [[rm]] Command}

@@ -35,10 +35,13 @@ see what is open.  nytid is the overview and the launcher.  Each project's
   - `todo sync` marks a todo done when its bead was closed in the project,
     and pulls title changes.
   - **A bead reopened in the project reopens its todo** (user decision):
-    beads wins.  To tell this apart from a close that failed, `done` sets
-    `close_pending` in the link when `bd close` fails.  `sync` retries only
-    pending closes.  A done todo whose bead is open and not pending goes back
-    to `pending` (and `closed` is cleared).
+    beads wins.  To tell this apart from a close that never happened,
+    the link records `seen_closed` once nytid has closed the bead or seen
+    it closed (ruling in Task 4, replacing an earlier `close_pending`
+    flag, which todos completed other than by `done` never got).  A done
+    todo whose bead is open is reopened if `seen_closed` is set (and the
+    flag and `closed` are cleared); otherwise sync closes the bead, as
+    GitHub sync does.
 - Only **actionable** top beads are imported (user decision): status `open`,
   `in_progress` or `blocked`, and `issue_type` `task`, `bug`, `feature`,
   `epic` or `chore`, plus `spike` and `story` (ruling after Task 0: 1.3.2
@@ -120,7 +123,7 @@ Verified against `bd` 1.3.2 on 2026-12-07, in a throwaway project
 
 **Link field.**  `TodoItem` gets `beads: dict[str, str] | None` with
 `{"project": <workspace root as bd reports it>, "id": <bead id>}`, plus
-`"close_pending": "true"` only while a close from `done` has failed.  It
+`"seen_closed": "true"` once nytid has closed the bead or seen it closed.  It
 round-trips through storage, the editor front matter and the CSV/ICS exports
 exactly as `github` does (grep `"github"` in `todo.nw` for each site:
 `to_dict`, `dict_or_unchanged`, the editor, exports, `show`).
@@ -166,17 +169,19 @@ bead's `created_at`, converted like `github_time`.
 issue>>` runs `bd close <id> --reason "Done in nytid todo"` with cwd =
 project.  It never passes `--force`: an epic with open children, or a bead
 blocked by an open one, stays open in beads (the anti-goal).  On failure it
-warns (quoting `bd`'s reason), sets `close_pending`, and continues.  `sync`
-retries, and keeps warning until the project lets it close.
+warns (quoting `bd`'s reason) and continues; on success it sets
+`seen_closed`.  `sync` retries the close, and keeps warning until the
+project lets it close.
 
 **`sync`.**  The loop also handles `item.beads`.  It runs one `bd export` per
 project (cached per sync run).  The rules:
 
 | todo | bead | action |
 |---|---|---|
-| pending | closed | mark done, `closed` ← `closed_at` |
-| done, `close_pending` | open | `bd close`; on success clear the flag |
-| done, no flag | open | reopen: status `pending`, clear `closed`, print it |
+| not done | closed | mark done, `closed` ← `closed_at`, set `seen_closed` |
+| done, no `seen_closed` | open | `bd close`; on success set `seen_closed` |
+| done, `seen_closed` | open | reopen: status `pending`, clear `closed` and the flag |
+| done, no `seen_closed` | closed | set `seen_closed` |
 | any | title changed | pull title |
 
 A changed title is pulled in.  A missing
@@ -207,7 +212,7 @@ list integrations.
    with and without DIR, `import gh owner/repo` behaving as before, the
    bare old form failing, `import` alone printing help); import creates items with link, wd and label;
    re-import skips duplicates; `done` calls `bd close` with the right
-   cwd, and on failure sets `close_pending`; sync applies each row of the
+   cwd, and on success sets `seen_closed`; sync applies each row of the
    table (including reopening and the retry clearing the flag), and warns on a
    missing project.  These patch
    `subprocess.run` with the recorded output.
@@ -231,7 +236,7 @@ list integrations.
    `show`), red then green.  Commit.
 4. Add the `bd` helpers (`bd_where`, `bd_export`, `bd_close`, the parser and
    the top-bead filter).  Commit.
-5. Add the source dispatch and the beads path to `import`.  Commit.  Then close-on-`done` with `close_pending`.
+5. Add the source dispatch and the beads path to `import`.  Commit.  Then close-on-`done` with `seen_closed`.
    Commit.  Then the beads rules in `sync`.  Commit.
 6. The live drift test, the mutation check, `make -C tests test`, and a clean
    doc build (in the background).  Update the README/abstract/description and
