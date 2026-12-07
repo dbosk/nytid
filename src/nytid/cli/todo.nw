@@ -14102,6 +14102,497 @@ def test_gh_add_comment():
         assert "--body" in args
 @
 
+\section{Beads Integration}%
+\label{sec:todo-beads}
+
+Some projects track their work with beads, an issue tracker that keeps
+its issues---\emph{beads}---inside the project, in a [[.beads]]
+workspace that the [[bd]] command manages.  That suits the agents and
+people working in the project, but it scatters the work: what is open
+in one project is invisible from every other one.  The todo list is
+global, so it is where we want to \emph{follow} that work and
+\emph{resume} it from, while each project's [[bd]] stays the authority
+on the details.
+
+Three decisions shape the integration, and the rest of this section
+follows from them.
+\begin{description}
+\item[Only top-level beads] An epic with ten children is one piece of
+  work from the outside.  We import the beads that have no parent and
+  leave the children to [[bd]]: [[bd show]] and [[bd ready]], run in
+  the project, already know them.  Mirroring the hierarchy would double
+  the data that has to be kept in step for no gain in overview.
+\item[Status flows both ways] Completing a todo closes its bead, a bead
+  closed in the project completes its todo, and a bead reopened there
+  reopens it (\cref{sec:todo-beads-sync}).
+\item[We talk to [[bd]], never to its storage] The workspace is a Dolt
+  database, and the JSONL file some projects keep beside it is an
+  optional export that may be stale or absent.  [[bd]] with
+  [[--json]] is the interface beads documents, so every read and write
+  goes through it, run in the project's directory.
+\end{description}
+
+The section builds the pieces bottom-up: running [[bd]] and reading
+its answers, finding the project a directory belongs to, reading a
+project's beads and choosing the ones to import, and closing a bead.
+The commands that use them---[[import bd]], [[done]] and
+[[sync]]---extend their GitHub counterparts.
+
+\subsection{Running bd}
+
+Every call goes through [[run_bd]], which runs [[bd]] with the project
+as its working directory.  That is how [[bd]] finds its workspace: like
+[[git]], it walks up from the directory it starts in.  A failure
+becomes a [[BdError]] carrying [[bd]]'s own explanation, because the
+explanation is the useful part---\enquote{2 open child issues; close
+children first} tells the user what to do, an exit status does not.
+[[bd]] puts that explanation in one of two places: a failure it
+anticipated comes as a JSON object on standard output, with a machine
+code under [[error]] and sometimes a sentence under [[message]], while
+others come as plain text on standard error.  We look in both, and keep
+the code so that callers can tell an expected answer, such as
+\enquote{no workspace here}, from a real failure.
+
+An [[OSError]] is deliberately left alone.  It means that [[bd]] could
+not even be started, either because it is not installed or because the
+project directory is gone, and the callers react to that differently
+from a refusal by [[bd]].
+
+<<helpers>>=
+class BdError(RuntimeError):
+    """A `bd` command failed; `code` is its machine-readable error."""
+
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+def run_bd(project, *args):
+    """Run `bd *args` in the directory `project` and return its stdout.
+
+    Raises `BdError` when `bd` exits with an error, and lets the
+    `OSError` through when `bd` cannot be started at all.
+    """
+    result = subprocess.run(
+        ["bd", *args],
+        cwd=project,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        <<raise [[bd]]'s own explanation>>
+    return result.stdout
+@
+
+The JSON on standard output wins when there is any, since it is the
+form [[bd]] chose for the failures it expected:
+
+<<raise [[bd]]'s own explanation>>=
+code = None
+message = result.stderr.strip()
+try:
+    answer = json.loads(result.stdout)
+except json.JSONDecodeError:
+    answer = None
+if isinstance(answer, dict) and "error" in answer:
+    code = answer["error"]
+    message = answer.get("message") or answer["error"]
+raise BdError(
+    f"bd {args[0]} failed: {message or 'no explanation'}",
+    code=code,
+)
+@
+
+Successful answers come in two shapes.  Today [[bd]] prints a list
+command's result as a bare JSON array, but it can already wrap every
+answer as [[{"schema_version": 1, "data": ...}]], and its documentation
+announces that wrapping as the default of version 2.  Unwrapping it
+here means the callers never notice the switch.
+
+<<helpers>>=
+def parse_bd_json(text):
+    """Return the payload of a `bd --json` answer, unwrapped."""
+    answer = json.loads(text)
+    if (
+        isinstance(answer, dict)
+        and "schema_version" in answer
+        and "data" in answer
+    ):
+        return answer["data"]
+    return answer
+@
+
+A command that needs [[bd]] checks for it first, the way the GitHub
+commands check for [[gh]] with [[require_gh]], so that a missing
+installation gives one clear line instead of a traceback:
+
+<<helpers>>=
+def require_bd():
+    """Exit with an error when the `bd` command is not installed."""
+    if shutil.which("bd") is None:
+        typer.echo(
+            "Error: bd not found; install beads (bd)", err=True
+        )
+        raise typer.Exit(1)
+@
+
+\paragraph{Testing against a real bd.}
+[[bd]] is a local program, not a service, so the tests run the real
+thing in a temporary directory instead of replaying recorded output:
+the same [[bd]] the user has decides whether our reading of its
+answers is right.  The tests that need it are skipped where [[bd]] is
+not installed.  Creating a project takes several seconds, so one
+template project is built per test session and each test gets a copy
+of its own, which it may change freely; [[bd]] finds the copy's
+workspace as it would any other.
+
+The template holds one bead of each kind the import must tell apart:
+an epic with a child made each of the two ways [[bd]] offers
+([[--parent]], and a [[parent-child]] dependency added later), a
+standalone task, a spike, a closed chore, a deferred task and a
+decision record.
+
+[[bd]] reports usage statistics, queued in the home directory, unless
+[[DO_NOT_TRACK]] is set.  The tests' home is already a sandbox
+(\cref{sec:home-sandbox}), but a test has no business sending
+statistics either, so every [[bd]] the tests start has it set.
+
+<<test functions>>=
+needs_bd = pytest.mark.skipif(
+  shutil.which("bd") is None, reason="bd (beads) is not installed",
+)
+BD_TEST_ENV = {"DO_NOT_TRACK": "1", "BD_NON_INTERACTIVE": "1"}
+
+
+def bd_setup(project, *args):
+  """Run `bd` to build a test project; return its JSON answer."""
+  result = subprocess.run(
+    ["bd", *args, "--json"], cwd=project,
+    capture_output=True, text=True, check=True,
+    env={**os.environ, **BD_TEST_ENV},
+  )
+  return json.loads(result.stdout) if result.stdout.strip() else None
+
+
+@pytest.fixture(scope="session")
+def beads_template(tmp_path_factory):
+  """A beads project with one bead of each kind; built once."""
+  if shutil.which("bd") is None:
+    pytest.skip("bd (beads) is not installed")
+  root = tmp_path_factory.mktemp("beads") / "project"
+  root.mkdir()
+  subprocess.run(
+    ["bd", "init", "--prefix", "demo", "--stealth"], cwd=root,
+    capture_output=True, check=True,
+    env={**os.environ, **BD_TEST_ENV},
+  )
+  ids = {}
+
+  def create(name, *args):
+    ids[name] = bd_setup(root, "create", name, *args)["id"]
+
+  create("Epic", "-t", "epic", "-p", "1")
+  create("Child by parent", "--parent", ids["Epic"])
+  create("Child by dependency")
+  bd_setup(root, "dep", "add", ids["Child by dependency"],
+           ids["Epic"], "--type", "parent-child")
+  create("Standalone", "-p", "0")
+  create("Spike", "-t", "spike", "-p", "3")
+  create("Closed chore", "-t", "chore")
+  bd_setup(root, "close", ids["Closed chore"], "--reason", "done")
+  create("Deferred")
+  bd_setup(root, "update", ids["Deferred"], "--status", "deferred")
+  create("Decision", "-t", "decision")
+  return root, ids
+
+
+@pytest.fixture
+def beads_project(beads_template, tmp_path, monkeypatch):
+  """A private copy of the template project, and its bead IDs."""
+  template, ids = beads_template
+  project = tmp_path / "project"
+  shutil.copytree(template, project)
+  for name, value in BD_TEST_ENV.items():
+    monkeypatch.setenv(name, value)
+  return project.resolve(), ids
+@
+
+With a real [[bd]] at hand, both places an explanation can come from
+are easy to provoke: closing the epic, whose children are open, is
+refused in plain text, and closing a bead that does not exist is
+answered in JSON.
+
+<<test functions>>=
+@needs_bd
+def test_run_bd_reports_plain_text_refusal(beads_project):
+  """A refusal on stderr becomes the BdError's message."""
+  project, ids = beads_project
+  with pytest.raises(BdError, match="open child"):
+    run_bd(project, "close", ids["Epic"])
+
+
+@needs_bd
+def test_run_bd_reports_json_error(beads_project):
+  """A JSON error on stdout becomes the message and the code."""
+  project, _ = beads_project
+  with pytest.raises(BdError, match="no issue found"):
+    run_bd(project, "close", "demo-none", "--json")
+
+
+def test_run_bd_lets_a_missing_directory_through(tmp_path):
+  """Without a directory to run in, the OSError reaches the caller."""
+  with pytest.raises(OSError):
+    run_bd(tmp_path / "gone", "where", "--json")
+
+
+def test_parse_bd_json_unwraps_the_envelope():
+  """Both answer shapes give the same payload."""
+  assert parse_bd_json('[{"id": "a"}]') == [{"id": "a"}]
+  assert parse_bd_json(
+    '{"schema_version": 1, "data": [{"id": "a"}]}'
+  ) == [{"id": "a"}]
+  assert parse_bd_json(
+    '{"schema_version": 1, "path": "/p/.beads"}'
+  ) == {"schema_version": 1, "path": "/p/.beads"}
+@
+
+Whether [[bd]] is installed is a fact about the machine, so the test
+of the missing case has to replace the lookup:
+
+<<test functions>>=
+def test_require_bd_exits_when_bd_is_missing():
+  """No bd on the PATH ends the command with an error."""
+  with patch("nytid.cli.todo.shutil.which", return_value=None):
+    with pytest.raises(typer.Exit):
+      require_bd()
+@
+
+\subsection{Finding the project}
+
+The import takes a directory, the current one by default, and needs the
+project that directory belongs to: its root becomes the todo's working
+directory and the place every later [[bd]] call runs.  We ask [[bd]]
+rather than look for the nearest [[.beads]] directory ourselves.  The
+two disagree in exactly the cases that matter.  The home directory may
+hold a [[.beads]] directory of [[bd]]'s own global state, which is no
+project, and a git worktree shares the workspace of its main checkout,
+so a directory search would see a second project where there is one.
+[[bd where]] names the workspace directory, and the project is its
+parent.  \enquote{No workspace} is an answer here, not a failure, so it
+becomes [[None]]; anything else [[bd]] refuses is passed on.
+
+<<helpers>>=
+def bd_project_root(directory):
+    """Return the root of the beads project containing `directory`.
+
+    Returns None when `directory` belongs to no beads project.
+    """
+    try:
+        answer = parse_bd_json(run_bd(directory, "where", "--json"))
+    except BdError as error:
+        if error.code == "no_beads_directory":
+            return None
+        raise
+    return str(pathlib.Path(answer["path"]).parent)
+@
+
+<<test functions>>=
+@needs_bd
+def test_bd_project_root_from_a_subdirectory(beads_project):
+  """A directory deep inside the project resolves to its root."""
+  project, _ = beads_project
+  inside = project / "src" / "deeper"
+  inside.mkdir(parents=True)
+  assert bd_project_root(inside) == str(project)
+
+
+@needs_bd
+def test_bd_project_root_is_none_outside_projects(tmp_path, monkeypatch):
+  """A directory in no beads project gives None, not an error."""
+  monkeypatch.setenv("DO_NOT_TRACK", "1")
+  assert bd_project_root(tmp_path) is None
+@
+
+\subsection{Reading a project's beads}
+
+One [[bd export]] gives every issue of the project, one JSON object per
+line, each with its dependencies.  The dependencies are why we use it:
+[[bd list --json]] summarises issues without them, and without them we
+cannot tell a child from a top-level bead.  It also costs one [[bd]]
+call per project rather than one per bead, which matters at close to a
+second a call.
+
+The export can carry more than issues.  Each record says what it is
+under [[_type]], and the documentation mentions memory records and a
+leading format line; neither appeared in our projects, but a reader
+that keeps only what it knows how to use is not broken by them when
+they do.
+
+<<helpers>>=
+def parse_bd_export(text):
+    """Return the issue records of a `bd export` JSONL text."""
+    records = (
+        json.loads(line) for line in text.splitlines() if line.strip()
+    )
+    return [r for r in records if r.get("_type") == "issue"]
+
+
+def bd_issues(project):
+    """Return every issue of the beads project at `project`."""
+    return parse_bd_export(run_bd(project, "export"))
+@
+
+<<test functions>>=
+def test_parse_bd_export_keeps_issue_records_only():
+  """Header lines, memories and blank lines are skipped."""
+  text = "\n".join([
+    '{"_schema": "beads-jsonl/1"}',
+    '{"_type": "issue", "id": "demo-a", "title": "A"}',
+    "",
+    '{"_type": "memory", "key": "k"}',
+    '{"_type": "issue", "id": "demo-b", "title": "B"}',
+  ])
+  assert [r["id"] for r in parse_bd_export(text)] == [
+    "demo-a", "demo-b",
+  ]
+
+
+@needs_bd
+def test_bd_issues_reads_every_bead(beads_project):
+  """The export holds all beads, closed and deferred ones too."""
+  project, ids = beads_project
+  assert {i["id"] for i in bd_issues(project)} == set(ids.values())
+@
+
+\subsection{Choosing the beads to import}
+
+A bead is top-level when no [[parent-child]] dependency gives it a
+parent.  The child holds that dependency, whichever way it was made:
+[[bd create --parent E]] and [[bd dep add C E --type parent-child]]
+both store [[{issue_id: C, depends_on_id: E, type: "parent-child"}]]
+on [[C]].  A bead whose parent is closed is still a child; it is the
+parent's business whether it is finished, and promoting it to the top
+level would make it reappear in the todo list after its epic was done.
+
+<<helpers>>=
+def bead_parent_ids(issue):
+    """Return the IDs of the beads `issue` is a child of."""
+    return {
+        dependency["depends_on_id"]
+        for dependency in issue.get("dependencies") or []
+        if dependency.get("type") == "parent-child"
+        and dependency.get("issue_id", issue["id"]) == issue["id"]
+    }
+@
+
+Of the top-level beads, only actionable work becomes a todo.
+[[deferred]] beads were set aside on purpose, [[pinned]] ones are
+standing context rather than tasks, [[hooked]] ones belong to an agent
+already, and [[closed]] ones are done; a deferred bead is picked up by
+a later import once it is taken up again.  Of the issue types, the
+work types qualify---including [[spike]] and [[story]], which are
+investigations and features by other names.  A [[decision]] records
+an architecture decision and a [[milestone]] contains no work of its
+own, and the system types ([[message]], [[gate]], [[molecule]],
+[[event]]) coordinate agents rather than describe work.
+
+<<constants>>=
+BEADS_ACTIONABLE_STATUSES = ("open", "in_progress", "blocked")
+BEADS_ACTIONABLE_TYPES = (
+    "task", "bug", "feature", "epic", "chore", "spike", "story",
+)
+<<helpers>>=
+def is_actionable_bead(issue):
+    """Tell whether `issue` is work someone could take up now."""
+    return (
+        issue.get("status") in BEADS_ACTIONABLE_STATUSES
+        and issue.get("issue_type") in BEADS_ACTIONABLE_TYPES
+    )
+
+
+def top_level_beads(issues):
+    """Return the actionable beads of `issues` that have no parent."""
+    return [
+        issue
+        for issue in issues
+        if not bead_parent_ids(issue) and is_actionable_bead(issue)
+    ]
+@
+
+The template has an epic, a standalone task and a spike at the top,
+and everything else is either a child or not actionable:
+
+<<test functions>>=
+@needs_bd
+def test_top_level_beads_selects_actionable_roots(beads_project):
+  """Children, closed, deferred and decision beads stay out."""
+  project, ids = beads_project
+  chosen = {i["id"] for i in top_level_beads(bd_issues(project))}
+  assert chosen == {ids["Epic"], ids["Standalone"], ids["Spike"]}
+
+
+def test_top_level_beads_keeps_out_a_closed_epics_child():
+  """A child stays a child when its epic is closed."""
+  issues = [
+    {"id": "e", "status": "closed", "issue_type": "epic"},
+    {"id": "c", "status": "open", "issue_type": "task",
+     "dependencies": [{"issue_id": "c", "depends_on_id": "e",
+                       "type": "parent-child"}]},
+  ]
+  assert top_level_beads(issues) == []
+@
+
+\subsection{Closing a bead}
+
+nytid writes to a project's beads in one way only: it closes the bead
+whose todo the user completed.  It never passes [[--force]].  [[bd]]
+refuses to close an epic whose children are open, or a bead an open
+bead blocks, and those refusals protect the project's own bookkeeping;
+overriding them from outside the project would silently change what
+the project's agents see.  The refusal reaches the caller as a
+[[BdError]] instead.
+
+<<constants>>=
+BD_CLOSE_REASON = "Done in nytid todo"
+<<helpers>>=
+def bd_close(project, bead_id):
+    """Close the bead `bead_id` of the project at `project`."""
+    run_bd(project, "close", bead_id, "--reason", BD_CLOSE_REASON)
+@
+
+<<test functions>>=
+@needs_bd
+def test_bd_close_closes_the_bead(beads_project):
+  """A closed bead is closed in the project, with our reason."""
+  project, ids = beads_project
+  bd_close(project, ids["Standalone"])
+  closed = {
+    i["id"]: i for i in bd_issues(project)
+  }[ids["Standalone"]]
+  assert closed["status"] == "closed"
+  assert closed["close_reason"] == BD_CLOSE_REASON
+@
+
+A todo is identified with its bead by the pair of project and ID, the
+counterpart of [[github_key]]: the same ID could in principle occur in
+two projects, and the import and the duplicate check both need the
+pair.
+
+<<helpers>>=
+def beads_key(item):
+    """Return the (project, bead ID) a todo is linked to."""
+    return (item.beads["project"], item.beads["id"])
+@
+
+<<test functions>>=
+def test_beads_key_is_project_and_id():
+  """The key names both the project and the bead."""
+  item = TodoItem(
+    id=1, title="T", beads={"project": "/p", "id": "demo-a"},
+  )
+  assert beads_key(item) == ("/p", "demo-a")
+@
+
 \section{Subcommands}
 
 We organize commands by workflow: adding and listing items, completing
@@ -40047,6 +40538,7 @@ import os
 import pathlib
 import random
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -40217,6 +40709,17 @@ from nytid.cli.todo import (
     TodoStatus,
     LsFormat,
     coerce_ls_format,
+    BdError,
+    run_bd,
+    parse_bd_json,
+    require_bd,
+    bd_project_root,
+    parse_bd_export,
+    bd_issues,
+    top_level_beads,
+    BD_CLOSE_REASON,
+    bd_close,
+    beads_key,
 )
 
 runner = CliRunner()
