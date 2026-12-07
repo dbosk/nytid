@@ -40146,12 +40146,16 @@ def sync(
     repo: Annotated[str | None,
                     sync_repo_opt] = None,
 ):
-    """Sync todo items with GitHub issues/PRs."""
-    require_gh()
+    """Sync todo items with GitHub issues/PRs and with beads."""
     _, todos = load_todos()
     changes = 0
     touched = []
 
+    if any(
+        item.github and (not repo or item.github["repo"] == repo)
+        for item in todos
+    ):
+        require_gh()
     for item in todos:
         if not item.github:
             continue
@@ -40183,6 +40187,9 @@ def sync(
         <<sync state to github>>
         <<sync title from github>>
 
+    if not repo:
+        <<sync the beads-linked todos>>
+
     <<store the synced fields under the lock>>
     typer.echo(f"Sync complete. {changes} changes.")
 @
@@ -40203,7 +40210,11 @@ an item that is already done keeps its stamp (\cref{sec:todo-closed}).
 Had the sync seen the fresh item, [[set_status]] would have left that
 stamp alone; replaying the snapshot's [[closed]] would instead replace
 it with GitHub's time.  So for an item that is done in the store we
-skip [[closed]], and the stored stamp stays.
+skip [[closed]], and the stored stamp stays.  An item the sync reopens,
+as a bead reopened in its project does (\cref{sec:todo-beads-sync}),
+loses the stamp all the same: an item that is not done is read back
+without one, since loading passes every such item through
+[[set_status]] (\cref{sec:todo-active-stack}).
 
 <<store the synced fields under the lock>>=
 def store_synced(next_id, todos, stack):
@@ -40437,6 +40448,290 @@ def test_sync_marks_done_from_github(
         assert todos[0].closed == github_time(
             {"closedAt": "2026-10-08T12:03:59Z"}, "closedAt"
         )
+@
+
+\subsection{Syncing beads}%
+\label{sec:todo-beads-sync}
+
+[[sync]] also keeps beads-linked todos in step with their beads
+(\cref{sec:todo-beads}), in both directions.  Its rules for a todo and
+its bead are these:
+\begin{description}
+\item[Closed in the project] A bead closed there, by an agent or by
+  hand, completes its todo, with the time the bead was closed.
+\item[Done in nytid] A done todo whose bead is open and was never seen
+  closed has not reached the project yet---[[bd]] refused it, the
+  project was unreachable, or the todo was completed some other way
+  than by [[done]], as when a parent completes with its last child.
+  The sync closes the bead, as it closes a GitHub issue.
+\item[Reopened in the project] A done todo whose bead is open
+  \emph{again}---nytid saw it closed---was reopened by someone who
+  found the work unfinished.  The project knows best, so the todo
+  goes back to pending.
+\item[Renamed in the project] The bead's title replaces the todo's,
+  as an issue's does.
+\end{description}
+Telling the last two open cases apart is what [[seen_closed]] in the
+link is for (\cref{sec:todo-data-model}).
+
+The GitHub items need [[gh]] and the beads-linked ones [[bd]], so each
+is required only when there are items of its kind to sync: a machine
+with beads projects but no [[gh]] can still sync them.  [[--repo]]
+names a GitHub repository, so it limits the sync to GitHub items.
+Without [[bd]], the beads-linked todos are skipped with one warning
+rather than failing the GitHub part of the sync.
+
+Each project is read once, with one [[bd export]] for all its linked
+todos, since a [[bd]] call costs close to a second.  A project that
+cannot be read---moved, deleted, or its database busy---is reported
+once and its todos are left as they are; so is a bead that has
+disappeared from its project.
+
+<<sync the beads-linked todos>>=
+beads_items = [item for item in todos if item.beads]
+if beads_items and shutil.which("bd") is None:
+    typer.echo(
+        "  Warning: bd not found; beads-linked items not synced",
+        err=True,
+    )
+    beads_items = []
+project_beads = {}
+for item in beads_items:
+    project = item.beads["project"]
+    if project not in project_beads:
+        <<read the beads of [[project]] once>>
+    if project_beads[project] is None:
+        continue
+    bead = project_beads[project].get(item.beads["id"])
+    if bead is None:
+        typer.echo(
+            f"  Warning: #{item.id} bead {item.beads['id']} "
+            f"not found in {project}",
+            err=True,
+        )
+        continue
+
+    touched.append((item_fields(item), item))
+    <<sync state with beads>>
+    <<sync title from beads>>
+<<read the beads of [[project]] once>>=
+try:
+    project_beads[project] = {
+        issue["id"]: issue for issue in bd_issues(project)
+    }
+except (BdError, OSError) as error:
+    typer.echo(
+        f"  Warning: could not read beads in {project}: {error}",
+        err=True,
+    )
+    project_beads[project] = None
+@
+
+The state rules are the four cases above.  Each change to the link is
+a new dictionary rather than an update in place, so that the replay
+under the lock sees the link differ from what was read and stores it.
+
+<<sync state with beads>>=
+bead_closed = bead["status"] == "closed"
+seen_closed = item.beads.get("seen_closed") == "true"
+if bead_closed and item.status != "done":
+    set_status(
+        item, "done", closed_at=github_time(bead, "closed_at"),
+    )
+    item.beads = {**item.beads, "seen_closed": "true"}
+    changes += 1
+    typer.echo(f"  #{item.id} marked done (closed in beads)")
+    stop_todo_tracking(item.id, item, todos)
+elif bead_closed and not seen_closed:
+    item.beads = {**item.beads, "seen_closed": "true"}
+elif not bead_closed and item.status == "done":
+    if seen_closed:
+        <<reopen the todo of a reopened bead>>
+    else:
+        <<close the bead of a done todo>>
+@
+
+A reopened bead takes the todo back to pending and forgets that the
+bead was seen closed, so that completing the todo again closes it
+again:
+
+<<reopen the todo of a reopened bead>>=
+set_status(item, "pending")
+item.beads = {
+    key: value
+    for key, value in item.beads.items()
+    if key != "seen_closed"
+}
+changes += 1
+typer.echo(
+    f"  #{item.id} reopened "
+    f"(bead {item.beads['id']} is open again)"
+)
+<<close the bead of a done todo>>=
+try:
+    bd_close(project, item.beads["id"])
+except (BdError, OSError) as error:
+    typer.echo(
+        f"  Warning: #{item.id} could not close bead "
+        f"{item.beads['id']}: {error}",
+        err=True,
+    )
+else:
+    item.beads = {**item.beads, "seen_closed": "true"}
+    changes += 1
+    typer.echo(f"  #{item.id} closed bead {item.beads['id']}")
+@
+
+A renamed bead renames its todo, as a renamed issue does:
+
+<<sync title from beads>>=
+if bead["title"] and bead["title"] != item.title:
+    old_title = item.title
+    item.title = bead["title"]
+    changes += 1
+    typer.echo(
+        f"  #{item.id} title updated: "
+        f"{old_title} -> {item.title}"
+    )
+@
+
+Let's verify each rule against a real project, and that one project
+is read once, and that what cannot be read is only a warning:
+
+<<test functions>>=
+def beads_todo(todo_id, project, bead_id, **fields):
+  """Return a todo linked to the bead `bead_id` of `project`."""
+  link = {"project": str(project), "id": bead_id}
+  if fields.pop("seen_closed", False):
+    link["seen_closed"] = "true"
+  return TodoItem(
+    id=todo_id, title=fields.pop("title", "Old title"),
+    created="2026-02-20T10:00:00", beads=link, **fields,
+  )
+
+
+@needs_bd
+def test_sync_completes_a_todo_whose_bead_was_closed(
+  temp_todo_dir, beads_project,
+):
+  """A bead closed in the project marks its todo done."""
+  project, ids = beads_project
+  save_todos(2, [beads_todo(1, project, ids["Closed chore"])])
+  result = runner.invoke(cli, ["sync"])
+  assert result.exit_code == 0, result.output
+  assert "#1 marked done (closed in beads)" in result.output
+  _, todos = load_todos()
+  assert todos[0].status == "done"
+  assert todos[0].closed is not None
+  assert todos[0].beads["seen_closed"] == "true"
+
+
+@needs_bd
+def test_sync_closes_a_bead_never_seen_closed(
+  temp_todo_dir, beads_project,
+):
+  """A todo done in nytid closes its still-open bead."""
+  project, ids = beads_project
+  save_todos(2, [
+    beads_todo(1, project, ids["Standalone"], status="done",
+               closed="2026-10-08T10:00:00"),
+  ])
+  result = runner.invoke(cli, ["sync"])
+  assert result.exit_code == 0, result.output
+  assert f"#1 closed bead {ids['Standalone']}" in result.output
+  beads = {i["id"]: i for i in bd_issues(project)}
+  assert beads[ids["Standalone"]]["status"] == "closed"
+  _, todos = load_todos()
+  assert todos[0].beads["seen_closed"] == "true"
+
+
+@needs_bd
+def test_sync_reopens_a_todo_whose_bead_was_reopened(
+  temp_todo_dir, beads_project,
+):
+  """A bead open again after nytid saw it closed reopens the todo."""
+  project, ids = beads_project
+  save_todos(2, [
+    beads_todo(1, project, ids["Standalone"], status="done",
+               closed="2026-10-08T10:00:00", seen_closed=True),
+  ])
+  result = runner.invoke(cli, ["sync"])
+  assert result.exit_code == 0, result.output
+  assert (
+    f"#1 reopened (bead {ids['Standalone']} is open again)"
+    in result.output
+  )
+  beads = {i["id"]: i for i in bd_issues(project)}
+  assert beads[ids["Standalone"]]["status"] == "open"
+  _, todos = load_todos()
+  assert todos[0].status == "pending"
+  assert todos[0].closed is None
+  assert "seen_closed" not in todos[0].beads
+
+
+@needs_bd
+def test_sync_pulls_a_bead_title(temp_todo_dir, beads_project):
+  """The bead's title replaces a stale todo title."""
+  project, ids = beads_project
+  save_todos(2, [beads_todo(1, project, ids["Spike"])])
+  result = runner.invoke(cli, ["sync"])
+  assert result.exit_code == 0, result.output
+  _, todos = load_todos()
+  assert todos[0].title == "Spike"
+
+
+@needs_bd
+def test_sync_reads_each_project_once(temp_todo_dir, beads_project):
+  """Two todos of one project cost one bd export."""
+  project, ids = beads_project
+  save_todos(3, [
+    beads_todo(1, project, ids["Spike"]),
+    beads_todo(2, project, ids["Epic"]),
+  ])
+  with patch(
+    "nytid.cli.todo.subprocess.run", wraps=subprocess.run,
+  ) as run:
+    result = runner.invoke(cli, ["sync"])
+  assert result.exit_code == 0, result.output
+  exports = [
+    c for c in run.call_args_list if c[0][0][:2] == ["bd", "export"]
+  ]
+  assert len(exports) == 1
+
+
+@needs_bd
+def test_sync_warns_about_a_missing_bead(temp_todo_dir, beads_project):
+  """A bead gone from its project is a warning; the rest still sync."""
+  project, ids = beads_project
+  save_todos(3, [
+    beads_todo(1, project, "demo-gone"),
+    beads_todo(2, project, ids["Spike"]),
+  ])
+  result = runner.invoke(cli, ["sync"])
+  assert result.exit_code == 0, result.output
+  assert "#1 bead demo-gone not found" in result.output
+  _, todos = load_todos()
+  assert todos[1].title == "Spike"
+
+
+def test_sync_warns_about_a_missing_project(temp_todo_dir, tmp_path):
+  """A project that is gone is a warning, not a failed sync."""
+  save_todos(2, [beads_todo(1, tmp_path / "gone", "demo-x")])
+  with patch("nytid.cli.todo.shutil.which", return_value="/bin/bd"):
+    result = runner.invoke(cli, ["sync"])
+  assert result.exit_code == 0, result.output
+  assert "could not read beads" in result.output
+  _, todos = load_todos()
+  assert todos[0].status == "pending"
+
+
+def test_sync_of_beads_needs_no_gh(temp_todo_dir, tmp_path):
+  """With only beads-linked todos, a missing gh does not matter."""
+  save_todos(2, [beads_todo(1, tmp_path / "gone", "demo-x")])
+  with patch("nytid.cli.todo.gh_available", return_value=False), \
+       patch("nytid.cli.todo.shutil.which", return_value="/bin/bd"):
+    result = runner.invoke(cli, ["sync"])
+  assert result.exit_code == 0, result.output
 @
 
 \subsection{The [[note]] Command}
