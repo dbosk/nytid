@@ -104,8 +104,10 @@ nytid track stats weekly
 
 ### `todo` — task management with agent support
 
-Priority-based task list with working-directory capture, notes, and GitHub issue
-sync. Tasks can be started interactively or handed off to AI agents in headless
+Priority-based task list with working-directory capture, notes, and two-way sync
+with GitHub issues and with beads (`bd`) projects, so that work tracked inside
+each project can be followed and resumed from one global list. Tasks can be
+started interactively or handed off to AI agents in headless
 mode. Tasks can wait for other tasks: `todo ready` and `todo next` offer only
 the tasks that nothing blocks, and the schedule view automatically slots those,
 and the tasks already in progress, into free time. A task that others wait for
@@ -118,6 +120,8 @@ nytid todo list
 nytid todo ready
 nytid todo start 5
 nytid todo done
+nytid todo import gh dbosk/nytid   # open GitHub issues
+nytid todo import bd               # top-level beads of this project
 nytid todo sync
 ```
 
