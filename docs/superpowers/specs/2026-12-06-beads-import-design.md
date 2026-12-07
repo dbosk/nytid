@@ -41,7 +41,9 @@ see what is open.  nytid is the overview and the launcher.  Each project's
     to `pending` (and `closed` is cleared).
 - Only **actionable** top beads are imported (user decision): status `open`,
   `in_progress` or `blocked`, and `issue_type` `task`, `bug`, `feature`,
-  `epic` or `chore`.
+  `epic` or `chore`, plus `spike` and `story` (ruling after Task 0: 1.3.2
+  lists these as core work types; `decision` (an ADR) and `milestone`
+  (“contains no work itself”) stay out).
 - Re-running the beads import adds only top beads that are new since last time,
   or that have newly become actionable (e.g. undeferred).  `sync` does not
   import new beads (my call: import stays an explicit act, as for GitHub).
@@ -83,29 +85,36 @@ see what is open.  nytid is the overview and the launcher.  Each project's
 
 ## Facts about `bd` this relies on
 
-From the beads docs (beads.gascity.com, which documents 1.3.4; the local
-npm package is 1.3.2), as fetched on 2026-12-06.  The builder **re-verifies
-each one against the real binary** and records fixtures:
+Verified against `bd` 1.3.2 on 2026-12-07, in a throwaway project
+(Task 0):
 
-- In legacy mode, `--json` output from `list/show/close` is a raw JSON array.
-  `BD_JSON_ENVELOPE=1` wraps it as `{"schema_version":1,"data":…}`, which is
-  documented to become the default in v2.0.  The parser accepts both forms.
-- Issue fields: `id`, `title`, `status`, `priority` (0–4), `issue_type`,
-  `created_at` (RFC3339), `closed_at`, `close_reason`.
-- `bd export` writes JSONL, one issue per line with a `_type` of `"issue"`
-  (and an optional `{"_schema":…}` header line), and each line includes
-  `dependencies` records with `issue_id`, `depends_on_id` and `type`.  Some
-  docs say `bd list --json` may omit dependencies.
-- A `parent-child` dependency is held by the child (`issue_id` is the child,
-  `depends_on_id` the parent).  This is **inferred** from `bd dep add <child>
-  <parent>`, so verify it.
-- Statuses: `open`, `in_progress`, `blocked`, `deferred`, `closed`, `pinned`,
-  `hooked`, plus custom ones.
-- `bd close <id> --reason TEXT` (alias `done`).  The embedded Dolt store takes
-  a single writer.
-- `bd` finds `.beads/` by walking up from cwd.  It also has `-C DIR`.  IDs
-  are `<prefix>-<hash>`, with a per-project prefix, and children of an epic
-  may get `.N` suffixes.
+- `bd export` writes JSONL, one line per issue, with `"_type": "issue"`.
+  The fields are `id`, `title`, `status`, `priority` (an int; 0 is the
+  highest), `issue_type`, `created_at`, `closed_at` and `close_reason`
+  (UTC, `...Z`), plus `owner` and `created_by`, which hold personal data
+  taken from the git config.  `dependencies` appears only when there are
+  any: `[{issue_id, depends_on_id, type, ...}]`.  **The child holds
+  `parent-child`**: `issue_id` is the child, `depends_on_id` the parent.
+  Both `--parent` and `bd dep add C P --type parent-child` produce this.
+  There is no `parent` field.  No `_schema` header was seen, but the
+  parser tolerates one.
+- `bd where --json` (from the root or a subdirectory) gives `{"path":
+  "<root>/.beads", "prefix": …, "database_path": …}`, so the project root
+  is the parent of `path`.  When there is no workspace (including from
+  `~`, whose `~/.beads` holds only global state), it exits 1 with `{"error":
+  "no_beads_directory", "message": …}` on stdout.
+- `bd close ID --reason R --json` returns an array with the closed issue.
+  It **refuses**, exiting 1 with plain text on stderr, to close a bead that
+  is blocked by an open bead, or an epic with open children (`--force`
+  overrides).  A missing ID exits 1 with a JSON `error` on stdout.  So
+  error text can be on either stream.
+- Issue types in 1.3.2: `task`, `bug`, `feature`, `chore`, `epic`,
+  `decision`, `spike`, `story`, `milestone`, plus the system types
+  `message`, `molecule`, `gate` and `event`.
+- `bd` records usage analytics under `~/.beads/eventsData` (the binary
+  contains `gastownhall-eventsapi.com`).  `DO_NOT_TRACK=1` stops it
+  (checked: no event files were written).  Each `bd` call takes about
+  0.7–0.9 s.
 
 ## Design
 
@@ -155,7 +164,10 @@ bead's `created_at`, converted like `github_time`.
 
 **`done`.**  A chunk `<<close beads issue>>` next to `<<close github
 issue>>` runs `bd close <id> --reason "Done in nytid todo"` with cwd =
-project.  On failure it warns, sets `close_pending`, and continues.
+project.  It never passes `--force`: an epic with open children, or a bead
+blocked by an open one, stays open in beads (the anti-goal).  On failure it
+warns (quoting `bd`'s reason), sets `close_pending`, and continues.  `sync`
+retries, and keeps warning until the project lets it close.
 
 **`sync`.**  The loop also handles `item.beads`.  It runs one `bd export` per
 project (cached per sync run).  The rules:
