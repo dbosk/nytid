@@ -37997,6 +37997,7 @@ and capture the working context in which we discovered them.
 <<github commands>>=
 <<import group>>
 <<import command>>
+<<import beads command>>
 <<sync command>>
 <<note command>>
 @
@@ -38009,7 +38010,7 @@ repository: it is an unknown subcommand.
 def test_import_without_subcommand_lists_sources(temp_todo_dir):
   """`import` alone shows help; the group has one command per source."""
   group = typer.main.get_command(cli).commands["import"]
-  assert set(group.commands) == {"gh"}
+  assert set(group.commands) == {"gh", "bd"}
   result = runner.invoke(cli, ["import"])
   assert "Usage:" in result.output
 
@@ -38419,24 +38420,12 @@ for gh_item in new_items:
             gh_item["number"], 0.0
         )
     else:
-        candidate = TodoItem(
-            id=CANDIDATE_ID,
-            title=gh_item["title"],
-            labels=gh_labels,
-            parents=[resolved_parent],
+        priority = ask_import_priority(
+            gh_item["title"], gh_labels, todos,
+            parent_item=parent_item,
             deadline=inherited_deadline,
-            estimated=(
-                parse_hours(estimate)
-                if estimate else None
-            ),
-        )
-        active = get_active_siblings(
-            todos, candidate, who=who
-        )
-        priority = binary_search_priority(
-            active, candidate,
-            parent=parent_item,
-            todos=todos,
+            estimate=estimate,
+            who=who,
         )
 
     item = TodoItem(
@@ -38476,6 +38465,31 @@ for gh_item in new_items:
     imported.append(item)
 @
 
+Asking where an imported item belongs is the same question for every
+source, so it is a function that [[import bd]] shares too.  The
+candidate carries what the comparison may look at---its title, labels,
+parent, deadline and estimate---and it is compared only with the
+active siblings it would join.
+
+<<helpers>>=
+def ask_import_priority(
+    title, labels, todos, *, parent_item, deadline, estimate, who,
+):
+    """Ask the user where an imported item ranks among its siblings."""
+    candidate = TodoItem(
+        id=CANDIDATE_ID,
+        title=title,
+        labels=labels,
+        parents=[parent_item.id if parent_item else None],
+        deadline=deadline,
+        estimated=parse_hours(estimate) if estimate else None,
+    )
+    active = get_active_siblings(todos, candidate, who=who)
+    return binary_search_priority(
+        active, candidate, parent=parent_item, todos=todos,
+    )
+@
+
 The items above are built on the snapshot, and each is appended to it
 so that the next item's binary search compares against the ones
 imported before it.  Their IDs are therefore provisional: they come
@@ -38494,28 +38508,52 @@ stored goes through [[settle_placement]], as [[add]]'s does
 (\cref{sec:sibling-above-squeezed}): it may cut short the range of
 the sibling above it, and the next item is placed against the result.
 
+Both import commands commit through this chunk, so its duplicate check
+asks for the identity of either source.  [[import_key]] tags the
+source's own key with the source's name, so that a GitHub key and a
+beads key can never be taken for each other, and an item linked to
+neither has no key.  An item skipped here is reported in the shape the
+command's earlier check gives its skipped entries, which
+[[import_source_record]] rebuilds from the item's link.
+
+<<helpers>>=
+def import_key(item):
+    """Return the source-tagged identity of an imported todo, or None."""
+    if item.github:
+        return ("github", *github_key(item))
+    if item.beads:
+        return ("beads", *beads_key(item))
+    return None
+
+
+def import_source_record(item):
+    """Return the record the import's duplicate check gives `item`."""
+    if item.beads:
+        return {"id": item.beads["id"]}
+    return {
+        "_type": item.github["type"],
+        "number": item.github["number"],
+    }
+@
+
 <<commit the imported todos under the lock>>=
 def append_imported(next_id, todos, stack):
     if resolved_parent is not None:
         require_todo(todos, resolved_parent)
     stored = {
-        github_key(t): t for t in todos if t.github
+        import_key(t): t for t in todos if import_key(t)
     }
     committed = []
     for item in imported:
-        local = stored.get(github_key(item))
+        local = stored.get(import_key(item))
         if local is not None:
             typer.echo(
                 f"  Skipped {item.title}: imported "
                 f"meanwhile as #{local.id}"
             )
-            skipped_items.append((
-                {
-                    "_type": item.github["type"],
-                    "number": item.github["number"],
-                },
-                local,
-            ))
+            skipped_items.append(
+                (import_source_record(item), local)
+            )
             continue
         item.id = next_id
         next_id += 1
@@ -38779,29 +38817,40 @@ for gh_item in new_items:
     timestamps.append((dt, gh_item["number"]))
 
 timestamps.sort()
-n = len(timestamps)
-if resolved_parent is not None and parent_item is not None:
-    if parent_item.priority is None:
-        priorities = {
-            num: None
-            for _, num in timestamps
+priorities = spread_batch_priorities(
+    [number for _, number in timestamps], todos, parent_item
+)
+@
+
+Turning that order into numbers is the same for every source, so it
+is a function that [[import bd]] shares (\cref{sec:todo-beads-import}).
+It takes the batch as a list of keys ordered from the least to the most
+important item.  Under a parent the batch fills the parent's child
+interval, highest value first, so that it lands among the parent's
+children rather than among the top-level items; an unranked parent
+has no interval, and its imported children stay unranked with it.  At
+the top level the batch spreads evenly over $[0, 1]$.
+
+<<helpers>>=
+def spread_batch_priorities(ranked, todos, parent_item):
+    """Return a priority for each key of `ranked`.
+
+    `ranked` lists the batch from the least to the most important
+    item; `parent_item` is the parent the batch is placed under, or
+    None at the top level.
+    """
+    n = len(ranked)
+    if parent_item is not None:
+        if parent_item.priority is None:
+            return {key: None for key in ranked}
+        high, low = compute_child_priority_range(todos, parent_item)
+        values = distribute_priorities_in_range(n, high, low)
+        return {
+            key: values[i] for i, key in enumerate(reversed(ranked))
         }
-    else:
-        high, low = compute_child_priority_range(
-            todos, parent_item
-        )
-        values = distribute_priorities_in_range(
-            n, high, low
-        )
-        priorities = {}
-        for i, (dt, num) in enumerate(reversed(timestamps)):
-            priorities[num] = values[i]
-elif n == 1:
-    priorities = {timestamps[0][1]: 0.0}
-else:
-    priorities = {}
-    for i, (dt, num) in enumerate(timestamps):
-        priorities[num] = float(i) / (n - 1)
+    if n == 1:
+        return {ranked[0]: 0.0}
+    return {key: i / (n - 1) for i, key in enumerate(ranked)}
 @
 
 Let's verify that importing skips items already present locally,
@@ -39627,6 +39676,342 @@ def test_import_here_captures_wd_and_env(temp_todo_dir):
         "HOME": "/tmp/home",
         "USER": "alice",
     }
+@
+
+\subsection{Importing beads}%
+\label{sec:todo-beads-import}
+
+[[import bd]] is the beads counterpart of [[import gh]]: it turns the
+top-level beads of a project (\cref{sec:todo-beads}) into todos, under
+the same placement rules---an explicit [[--parent]], [[--top-level]],
+or the active todo---and with the same deadlines, estimates, working
+context and provenance.  Only the source differs, and with it three
+things: how the project is named, what identifies an imported item,
+and how the batch is ranked without asking.
+
+<<import beads command>>=
+@import_cli.command(name="bd")
+def import_beads(
+    directory: Annotated[str, import_dir_arg] = ".",
+    label: Annotated[list[str] | None,
+                     import_label_opt] = None,
+    <<import metadata options>>
+    skip_priority: Annotated[bool,
+                             import_bd_skip_prio_opt] = False,
+    who: Annotated[str | None,
+                   who_opt] = default_username,
+):
+    """Import the top-level beads of a beads project as todo items.
+
+    \b
+    Examples:
+      nytid todo import bd
+      nytid todo import bd ~/devel/nytid --top-level
+    """
+    require_bd()
+    <<find the beads project of [[directory]]>>
+    next_id, todos = load_todos()
+
+    <<resolve import parent and inherited metadata>>
+    <<resolve the import's [[discovered_from]]>>
+    <<fetch the project's top-level beads>>
+    <<filter already imported beads>>
+    <<create todos from beads>>
+    <<commit the imported todos under the lock>>
+    <<report imported beads>>
+    <<report skipped beads>>
+    typer.echo(f"Imported {imported_count} items.")
+@
+
+\paragraph{Naming the project.}
+A beads project is found from a directory, the way [[git]] finds a
+repository, so the argument is optional and any directory inside the
+project will do; standing in the project, [[nytid todo import bd]] is
+the whole command.  [[bd_project_root]] turns it into the project root.
+A directory that does not exist gets the same answer as one outside
+every project, since both mean that there is nothing there to import.
+
+<<argument and option definitions>>=
+import_dir_arg = typer.Argument(
+    help="A directory inside the beads project",
+)
+import_bd_skip_prio_opt = typer.Option(
+    "--skip-priority",
+    help="Rank by the beads' own priority instead of asking",
+)
+<<find the beads project of [[directory]]>>=
+try:
+    project = bd_project_root(os.path.expanduser(directory))
+except OSError:
+    project = None
+except BdError as error:
+    typer.echo(f"Error: {error}", err=True)
+    raise typer.Exit(1)
+if project is None:
+    typer.echo(
+        f"Error: no beads project found from {directory}", err=True
+    )
+    raise typer.Exit(1)
+@
+
+\paragraph{Identifying an imported bead.}
+The beads come from one [[bd export]], and a bead is already imported
+when a todo is linked to the same bead of the same project.  As with
+GitHub issues, a skipped bead is remembered with the todo it collided
+with, so that the user learns where it is.
+
+<<fetch the project's top-level beads>>=
+try:
+    candidates = top_level_beads(bd_issues(project))
+except (BdError, OSError) as error:
+    typer.echo(f"Error: {error}", err=True)
+    raise typer.Exit(1)
+<<filter already imported beads>>=
+existing = {beads_key(t): t for t in todos if t.beads}
+new_beads = []
+skipped_items = []
+for bead in candidates:
+    local = existing.get((project, bead["id"]))
+    if local is not None:
+        skipped_items.append((bead, local))
+    else:
+        new_beads.append(bead)
+@
+
+\paragraph{Ranking and creating the todos.}
+A project that uses beads has already ranked its work: every bead has a
+priority from [[0]], the most urgent, to [[4]].  Without interactive
+ranking we therefore order the batch by that priority, and only within
+one priority by age, older first being less urgent as for GitHub
+issues.  ISO times in UTC sort as text, so [[created_at]] needs no
+parsing to serve as the tie-breaker.
+
+<<create todos from beads>>=
+if skip_priority and new_beads:
+    ranked = [
+        bead["id"]
+        for bead in sorted(
+            new_beads,
+            key=lambda bead: (-bead["priority"], bead["created_at"]),
+        )
+    ]
+    priorities = spread_batch_priorities(ranked, todos, parent_item)
+else:
+    priorities = {}
+
+project_label = os.path.basename(project)
+imported = []
+for bead in new_beads:
+    <<create the todo for [[bead]]>>
+@
+
+Each todo carries the project's directory name as a label, as a GitHub
+item carries its repository's name, so that all the beads of one
+project can be listed together.  Its working directory is the project
+root unless [[--wd]] or [[--here]] says otherwise: that is where
+[[todo start]] should open, and where [[bd]] will run for it.  The
+creation time is the bead's; [[bd]] writes UTC with a [[Z]], as GitHub
+does, so [[github_time]] converts it (\cref{sec:todo-github-closed}).
+Every imported bead is open, since only actionable beads are chosen.
+
+<<create the todo for [[bead]]>>=
+bead_labels = list(inherited_labels)
+if project_label not in bead_labels:
+    bead_labels.append(project_label)
+if label:
+    bead_labels.extend(label)
+
+if parent_item is not None and parent_item.priority is None:
+    priority = None
+elif skip_priority:
+    priority = priorities.get(bead["id"], 0.0)
+else:
+    priority = ask_import_priority(
+        bead["title"], bead_labels, todos,
+        parent_item=parent_item,
+        deadline=inherited_deadline,
+        estimate=estimate,
+        who=who,
+    )
+
+item = TodoItem(
+    id=next_id,
+    title=bead["title"],
+    labels=bead_labels,
+    priority=priority,
+    who=who,
+    created=(
+        github_time(bead, "created_at")
+        or datetime.datetime.now().isoformat()
+    ),
+    deadline=inherited_deadline,
+    estimated=parse_hours(estimate) if estimate else None,
+    description=description or "",
+    parents=[resolved_parent],
+    wd=resolved_wd or project,
+    worktree=normalize_worktree_name(worktree),
+    env=resolved_env,
+    command=run_command,
+    discovered_from=resolved_discovered_from,
+    beads={"project": project, "id": bead["id"]},
+)
+todos.append(item)
+next_id += 1
+imported.append(item)
+@
+
+\paragraph{Reporting.}
+The receipts are [[import gh]]'s, with the bead's ID where GitHub's
+show the issue number.
+
+<<report imported beads>>=
+print_rows(
+    ["ID", "Title", "Bead"],
+    [
+        (f"#{item.id}", item.title, item.beads["id"])
+        for item in committed
+    ],
+)
+<<report skipped beads>>=
+if skipped_items:
+    typer.echo("Already imported (skipped):")
+    print_rows(
+        ["Local", "Title", "Bead"],
+        [
+            (f"#{local.id}", local.title, bead["id"])
+            for bead, local in skipped_items
+        ],
+    )
+    typer.echo(
+        f"Skipped {len(skipped_items)} already imported."
+    )
+@
+
+Let's verify the command against a real project, from inside it and
+from outside, twice, and without [[bd]] or a project:
+
+<<test functions>>=
+@needs_bd
+def test_import_bd_imports_the_top_level_beads(
+  temp_todo_dir, beads_project, monkeypatch,
+):
+  """Each actionable top-level bead becomes a linked todo."""
+  project, ids = beads_project
+  inside = project / "src"
+  inside.mkdir()
+  monkeypatch.chdir(inside)
+  result = runner.invoke(
+    cli, ["import", "bd", "--top-level", "--skip-priority"],
+  )
+  assert result.exit_code == 0, result.output
+  _, todos = load_todos()
+  assert {t.title for t in todos} == {"Epic", "Standalone", "Spike"}
+  for todo in todos:
+    assert todo.beads == {"project": str(project), "id": ids[todo.title]}
+    assert todo.wd == str(project)
+    assert project.name in todo.labels
+    assert todo.status == "pending"
+  assert "Imported 3 items." in result.output
+
+
+@needs_bd
+def test_import_bd_uses_the_given_directory(
+  temp_todo_dir, beads_project, tmp_path, monkeypatch,
+):
+  """A directory argument names the project, wherever we stand."""
+  project, _ = beads_project
+  elsewhere = tmp_path / "elsewhere"
+  elsewhere.mkdir()
+  monkeypatch.chdir(elsewhere)
+  result = runner.invoke(
+    cli, ["import", "bd", str(project), "--top-level",
+          "--skip-priority"],
+  )
+  assert result.exit_code == 0, result.output
+  _, todos = load_todos()
+  assert len(todos) == 3
+
+
+@needs_bd
+def test_import_bd_twice_skips_the_imported_beads(
+  temp_todo_dir, beads_project,
+):
+  """A second import names the beads it already has and adds none.
+
+  It recognises them before ranking, so the user is not asked
+  where beads go that are already in the list.
+  """
+  project, _ = beads_project
+  arguments = ["import", "bd", str(project), "--top-level"]
+  with patch(
+    "nytid.cli.todo.binary_search_priority", return_value=4.0,
+  ):
+    runner.invoke(cli, arguments)
+  with patch("nytid.cli.todo.binary_search_priority") as ask:
+    again = runner.invoke(cli, arguments)
+  assert again.exit_code == 0, again.output
+  ask.assert_not_called()
+  assert "Skipped 3 already imported." in again.output
+  assert "imported meanwhile" not in again.output
+  _, todos = load_todos()
+  assert len(todos) == 3
+
+
+@needs_bd
+def test_import_bd_outside_a_project_is_an_error(
+  temp_todo_dir, tmp_path, monkeypatch,
+):
+  """A directory in no beads project ends the import with an error."""
+  monkeypatch.setenv("DO_NOT_TRACK", "1")
+  monkeypatch.chdir(tmp_path)
+  result = runner.invoke(cli, ["import", "bd", "--top-level"])
+  assert result.exit_code == 1
+  assert "no beads project found" in result.output
+
+
+def test_import_bd_missing_directory_is_an_error(
+  temp_todo_dir, tmp_path,
+):
+  """A directory that does not exist is the same error, not a trace."""
+  result = runner.invoke(
+    cli, ["import", "bd", str(tmp_path / "gone"), "--top-level"],
+  )
+  assert result.exit_code == 1
+  assert "no beads project found" in result.output
+
+
+def test_import_bd_without_bd_exits(temp_todo_dir):
+  """No bd installed: one line, no attempt to run it."""
+  with patch("nytid.cli.todo.shutil.which", return_value=None):
+    result = runner.invoke(cli, ["import", "bd"])
+  assert result.exit_code == 1
+  assert "bd not found" in result.output
+
+
+def test_import_bd_offers_only_its_own_options():
+  """GitHub's options are not offered for beads."""
+  result = runner.invoke(cli, ["import", "bd", "--help"])
+  assert result.exit_code == 0
+  assert "--parent" in result.output
+  assert "--number" not in result.output
+  assert "--github-labels" not in result.output
+@
+
+Without interactive ranking, a bead's own priority orders the batch,
+and its age only breaks ties, so the project's P0 comes out on top:
+
+<<test functions>>=
+@needs_bd
+def test_import_bd_skip_priority_follows_bead_priority(
+  temp_todo_dir, beads_project,
+):
+  """P0 ranks above P1, which ranks above P3."""
+  project, _ = beads_project
+  runner.invoke(cli, ["import", "bd", str(project), "--top-level",
+                      "--skip-priority"])
+  _, todos = load_todos()
+  rank = {t.title: t.priority for t in todos}
+  assert rank["Standalone"] > rank["Epic"] > rank["Spike"]
 @
 
 \subsection{The [[sync]] Command}
