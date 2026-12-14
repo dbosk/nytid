@@ -164,6 +164,10 @@ NYTID_HOME=/tmp/nytid-sandbox nytid todo list
 The configuration then lives in `$NYTID_HOME/config.json` and the data
 directly under `$NYTID_HOME`.
 
+Without `NYTID_HOME`, the variable `TYPERCONF_FILE` of the configuration
+library, typerconf, names the configuration file when it is set; it moves
+only the configuration, not the data.
+
 ## Documentation
 
 For a full introduction and design overview, read the PDF found in the latest
