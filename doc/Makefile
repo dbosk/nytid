@@ -17,7 +17,6 @@ nytid.pdf: ../src/nytid/cli/zulip.tex
 nytid.pdf: ../src/nytid/cli/medvind.tex
 nytid.pdf: ../tests/conftest.tex
 nytid.pdf: ../src/nytid/cli/utils/init.tex
-nytid.pdf: ../src/nytid/cli/utils/defaults.tex
 nytid.pdf: ../src/nytid/cli/utils/rooms.tex
 nytid.pdf: ../src/nytid/cli/utils/labels.tex
 nytid.pdf: ../src/nytid/cli/utils/output.tex
