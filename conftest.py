@@ -24,6 +24,7 @@ merely hoped for.
 
 import pathlib
 
+import platformdirs
 import pytest
 import typerconf
 
@@ -32,11 +33,12 @@ TESTS_DIR = REPO_ROOT / "tests"
 SANDBOX_SOURCE = TESTS_DIR / "conftest.nw"
 SANDBOX_MODULE = TESTS_DIR / "conftest.py"
 
-# Read while `typerconf.dirs` still answers truthfully: once
-# tests/conftest.py has been imported it reports the sandbox, and the
-# question this module asks -- "would a write land in the user's own
+# The user's configuration directory, of every application (nytid's
+# is a directory below it).  Read now, while HOME is still the user's:
+# once tests/conftest.py has moved HOME into its sandbox, the question
+# this module asks -- "would a write land in the user's own
 # configuration?" -- would answer itself with a yes disguised as a no.
-REAL_CONFIG_DIR = pathlib.Path(typerconf.dirs.user_config_dir).resolve()
+REAL_CONFIG_DIR = pathlib.Path(platformdirs.user_config_dir()).resolve()
 
 BUILD_COMMAND = "make -C tests all      # or: cd tests && make test"
 
@@ -57,24 +59,16 @@ def sandbox_module_is_stale():
 def config_writes_escape_the_sandbox():
     """Return a reason string if `typerconf` still points at the user.
 
-    `typerconf` bakes the configuration path into the default
-    arguments of `read_config` and `write_config`; those are the exact
-    slots nytid rewrites under the NYTID_HOME that `tests/conftest.nw`
-    sets, so they are also where the redirection can be read back.
+    `typerconf` decides its file at each use; under the NYTID_HOME
+    and TYPERCONF_FILE that `tests/conftest.nw` sets, it is the
+    sandbox's, so asking it now shows whether the sandbox took.
     """
-    for method in (
-        typerconf.Config.read_config,
-        typerconf.Config.write_config,
-    ):
-        defaults = method.__defaults__
-        if not defaults:
-            continue
-        target = pathlib.Path(str(defaults[0])).resolve()
-        if target.is_relative_to(REAL_CONFIG_DIR):
-            return (
-                f"typerconf.Config.{method.__name__} still resolves to "
-                f"{target}, the real user configuration"
-            )
+    target = pathlib.Path(typerconf.default_conf_file()).resolve()
+    if target.is_relative_to(REAL_CONFIG_DIR):
+        return (
+            f"typerconf would use {target}, the real user "
+            f"configuration"
+        )
     return None
 
 
@@ -113,9 +107,7 @@ def pytest_configure(config):
     raise pytest.UsageError(
         "the nytid test suite's configuration sandbox is not in effect; "
         "running now would write the real user configuration in "
-        f"{REAL_CONFIG_DIR} (typerconf names that directory after "
-        "sys.argv[0], which is why it is the test runner's name and not "
-        "nytid's).\n"
+        f"{REAL_CONFIG_DIR}.\n"
         f"Reason: {reason}.\n"
         "tests/conftest.py is generated from tests/conftest.nw, and the "
         "root `make all` does not build it.  Build the test tree first:\n"
