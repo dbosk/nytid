@@ -21,8 +21,7 @@ import datetime
 from enum import Enum
 import logging
 import typer
-import typerconf as config
-from nytid.cli.utils.defaults import default, config_hint
+import typerconf
 from typing import Annotated
 
 from nytid.cli import courses as coursescli
@@ -531,7 +530,7 @@ We will use regex to match the courses and registers.
 <<external calendar commands>>
 
 @cli.command()
-def view(<<argument for matching courses>> = ".*",
+def view(*, <<argument for matching courses>> = ".*",
          <<option for matching registers, default to mine>>,
          <<option for username to filter for>>,
          <<default arguments for start and end dates>>,
@@ -794,14 +793,13 @@ from nytid.cli.utils.output import print_rows
 @
 
 Let us confirm the piped shape.
-Since [[external_ls]] reads the persisted configuration, we substitute
-the reader rather than write to the user's real config:
+[[external_ls]] reads the persisted configuration, which in the test suite
+is a file of its own (\cref{sec:config-fixtures}), so we store the sources
+there, as [[external add]] would:
 <<test functions>>=
-def test_external_ls_pipes_bare_sources(monkeypatch, capsys):
-  monkeypatch.setattr(
-    schedule_module, "get_external_sources",
-    lambda cli_sources=None: ["https://example.com/a.ics",
-                              "/srv/calendars/b.ics"])
+def test_external_ls_pipes_bare_sources(preserve_config, capsys):
+  set_external_sources(["https://example.com/a.ics",
+                        "/srv/calendars/b.ics"])
   external_ls()
   assert capsys.readouterr().out == (
     "https://example.com/a.ics\n"
@@ -813,13 +811,11 @@ def test_external_ls_pipes_bare_sources(monkeypatch, capsys):
 <<external calendar commands>>=
 externalcli.command(name="ls", hidden=True)(external_ls)
 <<test functions>>=
-def test_external_ls_alias_runs_list(monkeypatch):
+def test_external_ls_alias_runs_list(preserve_config):
   """`schedule external ls` is `list` under another name."""
   import re
   from typer.testing import CliRunner
-  monkeypatch.setattr(
-    schedule_module, "get_external_sources",
-    lambda cli_sources=None: ["https://example.com/a.ics"])
+  typerconf.set(SCHEDULE_EXTERNAL_ICS_CONFIG, "https://example.com/a.ics")
 
   listed = CliRunner().invoke(schedule_module.cli, ["external", "list"])
   aliased = CliRunner().invoke(schedule_module.cli, ["external", "ls"])
@@ -861,7 +857,11 @@ once, so the TTL lives in the configuration; setting it to [[0]]
 disables caching entirely---no reads, no writes.
 <<constants>>=
 SCHEDULE_CACHE_TTL_CONFIG = "schedule.external_ics_cache_ttl"
-DEFAULT_CACHE_TTL = default(SCHEDULE_CACHE_TTL_CONFIG, 3600, float)
+CACHE_TTL = typerconf.setting(
+    SCHEDULE_CACHE_TTL_CONFIG, type=float, default=3600,
+    help="Seconds that a fetched external calendar is reused; "
+         "0 disables the cache.",
+)
 @
 
 For a one-off forced refresh---say, right after a course was
@@ -880,7 +880,9 @@ no_cache_opt = typer.Option(
 @
 
 The library is config-free, so translating configuration and flag
-into the policy object is the CLI's job:
+into the policy object is the CLI's job.  The TTL is read when the
+policy is built, that is when a command runs.  A value that is no number
+gives the default with a warning, rather than stopping the schedule.
 <<helper functions>>=
 def build_calendar_cache(no_cache):
   """
@@ -888,10 +890,10 @@ def build_calendar_cache(no_cache):
   --no-cache flag. Returns None when caching is disabled (TTL <= 0).
   """
   from nytid import schedules as schedutils
-  if DEFAULT_CACHE_TTL <= 0:
+  ttl = CACHE_TTL.get_or_default()
+  if ttl <= 0:
     return None
-  return schedutils.CalendarCache(ttl=DEFAULT_CACHE_TTL,
-                                  read=not no_cache)
+  return schedutils.CalendarCache(ttl=ttl, read=not no_cache)
 @
 
 When the user knows the cached copies are wrong---a feed changed and
@@ -912,14 +914,8 @@ def external_clear_cache():
 
 Let's verify the option is wired into [[view]] and that the policy
 helper translates flag and configuration correctly.
-The direct tests pin [[DEFAULT_CACHE_TTL]] rather than read the live
-value: the developer's real configuration may legitimately set the
-TTL to zero, which would turn the policy into [[None]] and crash the
-assertions.
-For the config-dependent cases---a TTL of zero disables caching, an
-unset TTL falls back to one hour---we reload the module under a fake
-config, the same technique as for the output-format fallback
-(\cref{cli.schedule.test-setup}).
+The configuration is the test suite's own file, which the tests write
+and [[preserve_config]] puts back (\cref{sec:config-fixtures}).
 <<test functions>>=
 def test_no_cache_option_in_show():
   import inspect
@@ -927,45 +923,24 @@ def test_no_cache_option_in_show():
   assert "no_cache" in params
   assert params["no_cache"].default is False
 
-def test_build_calendar_cache_from_config(monkeypatch):
-  monkeypatch.setattr(schedule_module, "DEFAULT_CACHE_TTL", 1800.0)
+def test_build_calendar_cache_from_config(preserve_config):
+  CACHE_TTL.set(1800)
   cache = build_calendar_cache(False)
   assert cache.read is True
   assert cache.ttl == 1800.0
 
-def test_build_calendar_cache_no_cache_flag(monkeypatch):
-  monkeypatch.setattr(schedule_module, "DEFAULT_CACHE_TTL", 1800.0)
+def test_build_calendar_cache_no_cache_flag(preserve_config):
+  CACHE_TTL.set(1800)
   cache = build_calendar_cache(True)
   assert cache.read is False
 
-def test_build_calendar_cache_zero_ttl_disables(monkeypatch):
-  def fake_get(key):
-    if key == SCHEDULE_CACHE_TTL_CONFIG:
-      return 0
-    raise KeyError(key)
-  fake = MagicMock()
-  fake.get.side_effect = fake_get
-  monkeypatch.setattr(defaults.typerconf, "Config", lambda: fake)
-  defaults._reset_cache()
-  reloaded = importlib.reload(schedule_module)
-  try:
-    assert reloaded.DEFAULT_CACHE_TTL == 0
-    assert reloaded.build_calendar_cache(False) is None
-  finally:
-    defaults._reset_cache()
-    importlib.reload(schedule_module)
+def test_build_calendar_cache_zero_ttl_disables(preserve_config):
+  CACHE_TTL.set(0)
+  assert build_calendar_cache(False) is None
 
-def test_default_cache_ttl_is_one_hour(monkeypatch):
-  fake = MagicMock()
-  fake.get.side_effect = KeyError
-  monkeypatch.setattr(defaults.typerconf, "Config", lambda: fake)
-  defaults._reset_cache()
-  reloaded = importlib.reload(schedule_module)
-  try:
-    assert reloaded.DEFAULT_CACHE_TTL == 3600
-  finally:
-    defaults._reset_cache()
-    importlib.reload(schedule_module)
+def test_default_cache_ttl_is_one_hour(preserve_config):
+  CACHE_TTL.set(None)
+  assert build_calendar_cache(False).ttl == 3600
 
 def test_external_clear_cache_reports_count(monkeypatch, capsys):
   monkeypatch.setattr(nytid.schedules, "clear_cache",
@@ -975,7 +950,10 @@ def test_external_clear_cache_reports_count(monkeypatch, capsys):
 @
 
 The configured path is a list value in config, but we also accept a single
-string value for convenience.
+string value for convenience.  That coercion is the setting's type, so the
+setting reads either form as a list, and [[nytid config
+schedule.external_ics -s URL]] stores a list of one, which the
+[[external]] commands then extend and shrink.
 <<helper functions>>=
 def as_list(value):
   """
@@ -992,15 +970,16 @@ def as_list(value):
 
   return [value]
 
+EXTERNAL_ICS = typerconf.setting(
+  SCHEDULE_EXTERNAL_ICS_CONFIG, type=as_list,
+  help="External ICS URLs or file paths shown in every schedule.",
+)
+
 def get_external_sources(cli_sources=None):
   """
   Returns configured external sources merged with CLI-provided ones.
   """
-  sources = []
-  try:
-    sources.extend(as_list(config.get(SCHEDULE_EXTERNAL_ICS_CONFIG)))
-  except KeyError:
-    pass
+  sources = list(EXTERNAL_ICS.get_or_default() or [])
 
   if cli_sources:
     sources.extend(as_list(cli_sources))
@@ -1011,8 +990,7 @@ def set_external_sources(sources):
   """
   Persists external ICS sources.
   """
-  config.set(SCHEDULE_EXTERNAL_ICS_CONFIG,
-             list(dict.fromkeys(sources)))
+  EXTERNAL_ICS.set(list(dict.fromkeys(sources)))
 @
 
 \paragraph{Testing [[as_list]]}
@@ -1791,38 +1769,28 @@ Whether to include todos is the kind of preference a user settles on
 once, so like the printing switches the default is read from the
 configuration.
 <<option for scheduling todos>>=
-todo: Annotated[bool, todo_opt] = DEFAULT_SHOW_TODO
+todo: Annotated[bool, todo_opt]
 <<argument and option definitions>>=
-todo_opt = typer.Option(help="Schedule todos into free slots. "
-                             + config_hint("schedule.view.todo"))
+todo_opt = typer.Option(**SHOW_TODO.opt_kwargs())
 <<constants>>=
 SCHEDULE_VIEW_TODO_CONFIG = "schedule.view.todo"
-DEFAULT_SHOW_TODO = default(SCHEDULE_VIEW_TODO_CONFIG, True, bool)
+SHOW_TODO = typerconf.setting(
+  SCHEDULE_VIEW_TODO_CONFIG, type=bool, default=True,
+  help="Schedule todos into free slots.",
+)
 @
 
 Let's verify that the option is wired into the command and that an
-unset config means todos are scheduled.
-For the latter we reload the module under a fake empty config, the
-same technique as for the output-format fallback
-(\cref{cli.schedule.test-setup}), so we exercise the code path that
-normal use takes at import time.
+unset config means todos are scheduled.  The commands themselves read the
+setting when the flag is not given, which the tests of [[next]] show
+(\cref{cli.schedule.next}).
 <<test functions>>=
-def test_show_todo_option_defaults_to_scheduling(monkeypatch):
+def test_show_todo_option_defaults_to_scheduling(preserve_config):
   import inspect
   params = inspect.signature(view).parameters
   assert "todo" in params
-  assert params["todo"].default == DEFAULT_SHOW_TODO
-
-  fake = MagicMock()
-  fake.get.side_effect = KeyError
-  monkeypatch.setattr(defaults.typerconf, "Config", lambda: fake)
-  defaults._reset_cache()
-  reloaded = importlib.reload(schedule_module)
-  try:
-    assert reloaded.DEFAULT_SHOW_TODO is True
-  finally:
-    defaults._reset_cache()
-    importlib.reload(schedule_module)
+  SHOW_TODO.set(None)
+  assert SHOW_TODO.get() is True
 @
 
 With all occupied time now in [[schedule]], we extract the busy intervals
@@ -1952,14 +1920,18 @@ the header row is included for self-documentation.
 
 The four printing switches---format, week, location, and delimiter---are
 the kind of preference users set once and never change per invocation,
-so we resolve them from [[typerconf]] via the shared [[default]] helper
-(\cref{cli.utils.defaults}) at module import.
+so they are settings, and the options are built from them, as
+[[todo list]]'s are (\cref{sec:todo-list-defaults}): [[--help]] names
+each key, and the setting is read when the option is not given.  The
+keys were once under [[schedule.show]], when the command was
+[[schedule show]], and are still read there.
 
 The format setting needs one extra constraint: unlike the boolean and
 delimiter options, it is not free-form.  The config value must be one of
-the three supported output modes.  The natural representation is the
-[[OutputFormat]] enum itself, but that only works if the enum is tangled
-before the defaults block that uses it.
+the three supported output modes, which the setting's type checks with
+the [[OutputFormat]] enum, so the enum is tangled before the settings
+that use it.  The option leaves out the callback, as [[todo list]]'s
+format does, for the reason given there.
 
 <<types>>=
 class OutputFormat(str, Enum):
@@ -1974,24 +1946,35 @@ SCHEDULE_VIEW_WEEK_CONFIG = "schedule.view.week"
 SCHEDULE_VIEW_LOCATION_CONFIG = "schedule.view.location"
 SCHEDULE_VIEW_DELIMITER_CONFIG = "schedule.view.delimiter"
 
-DEFAULT_SHOW_FORMAT = default(SCHEDULE_VIEW_FORMAT_CONFIG,
-                              OutputFormat.table, OutputFormat)
-DEFAULT_SHOW_WEEK = default(SCHEDULE_VIEW_WEEK_CONFIG, False, bool)
-DEFAULT_SHOW_LOCATION = default(SCHEDULE_VIEW_LOCATION_CONFIG,
-                                True, bool)
-DEFAULT_SHOW_DELIMITER = default(SCHEDULE_VIEW_DELIMITER_CONFIG,
-                                 "\t", str)
+typerconf.renamed("schedule.show", "schedule.view")
+
+SHOW_FORMAT = typerconf.setting(
+  SCHEDULE_VIEW_FORMAT_CONFIG,
+  type=lambda value: OutputFormat(value).value,
+  default="table",
+  help="Output format: table, rich or csv.",
+)
+SHOW_WEEK = typerconf.setting(
+  SCHEDULE_VIEW_WEEK_CONFIG, type=bool, default=False,
+  help="Print week number and day of week.",
+)
+SHOW_LOCATION = typerconf.setting(
+  SCHEDULE_VIEW_LOCATION_CONFIG, type=bool, default=True,
+  help="Print location of event.",
+)
+SHOW_DELIMITER = typerconf.setting(
+  SCHEDULE_VIEW_DELIMITER_CONFIG, default="\t",
+  help="Delimiter for CSV output.",
+)
 @
 
 <<argument and option definitions>>=
-output_format_opt = typer.Option("--format", "-f",
-                                 help="Output format: table, rich or csv. "
-                                      + config_hint("schedule.view.format"),
-                                 case_sensitive=False)
+output_format_opt = typer.Option(
+  "--format", "-f", case_sensitive=False,
+  **{**SHOW_FORMAT.opt_kwargs(), "callback": None})
 @
 <<printing control options>>=
-output_format: Annotated[OutputFormat,
-                         output_format_opt] = DEFAULT_SHOW_FORMAT,
+output_format: Annotated[OutputFormat, output_format_opt],
 
 <<determine effective output format>>=
 if output_format == OutputFormat.table:
@@ -2156,16 +2139,14 @@ import sys
 
 We keep the [[week]] and [[location]] switches for both rich and CSV output.
 <<printing control options>>=
-week: Annotated[bool, week_opt] = DEFAULT_SHOW_WEEK,
+week: Annotated[bool, week_opt],
 <<argument and option definitions>>=
-week_opt = typer.Option(help="Print week number and day of week. "
-                             + config_hint("schedule.view.week"))
+week_opt = typer.Option(**SHOW_WEEK.opt_kwargs())
 @
 <<printing control options>>=
-location: Annotated[bool, location_opt] = DEFAULT_SHOW_LOCATION,
+location: Annotated[bool, location_opt],
 <<argument and option definitions>>=
-location_opt = typer.Option(help="Print location of event. "
-                                 + config_hint("schedule.view.location"))
+location_opt = typer.Option(**SHOW_LOCATION.opt_kwargs())
 @
 
 The next two switches exist for scripts that recreate events
@@ -2189,52 +2170,50 @@ It is off by default so that the columns of the default output, which
 scripts index by number (the queue script of \cref{AddingTAsToQueue}
 cuts [[-f 4-]]), stay where they are.
 <<printing control options>>=
-end_time: Annotated[bool, end_time_opt] = DEFAULT_SHOW_END_TIME,
+end_time: Annotated[bool, end_time_opt],
 <<argument and option definitions>>=
-end_time_opt = typer.Option(help="Print the end time of each event, "
-                                 "right after the start. "
-                                 + config_hint("schedule.view.end_time"))
+end_time_opt = typer.Option(**SHOW_END_TIME.opt_kwargs())
 <<constants>>=
 SCHEDULE_VIEW_END_TIME_CONFIG = "schedule.view.end_time"
-DEFAULT_SHOW_END_TIME = default(SCHEDULE_VIEW_END_TIME_CONFIG,
-                                False, bool)
+SHOW_END_TIME = typerconf.setting(
+  SCHEDULE_VIEW_END_TIME_CONFIG, type=bool, default=False,
+  help="Print the end time of each event, right after the start.",
+)
 @
 
 The time format is a [[strftime]] format applied to both timestamps.
-Its fallback repeats [[schedules.DEFAULT_EVENT_TIME_FORMAT]] instead of
+Its default repeats [[schedules.DEFAULT_EVENT_TIME_FORMAT]] instead of
 importing it, because this module defers importing [[nytid.schedules]]
-to call time (\cref{cli.schedule.test-setup}) and the default has to
-exist when the command signature is built.
+to call time (\cref{cli.schedule.test-setup}) and the setting is
+declared when the module is imported.
 <<printing control options>>=
-time_format: Annotated[str, time_format_opt] = DEFAULT_SHOW_TIME_FORMAT,
+time_format: Annotated[str, time_format_opt],
 <<argument and option definitions>>=
-time_format_opt = typer.Option(help="strftime format for the start "
-                                    "and end times, e.g. "
-                                    "'%Y-%m-%d %H:%M'. "
-                                    + config_hint(
-                                      "schedule.view.time_format"))
+time_format_opt = typer.Option(**SHOW_TIME_FORMAT.opt_kwargs())
 <<constants>>=
 SCHEDULE_VIEW_TIME_FORMAT_CONFIG = "schedule.view.time_format"
-DEFAULT_SHOW_TIME_FORMAT = default(SCHEDULE_VIEW_TIME_FORMAT_CONFIG,
-                                   "%d/%m %H:%M", str)
+DEFAULT_SHOW_TIME_FORMAT = "%d/%m %H:%M"
+SHOW_TIME_FORMAT = typerconf.setting(
+  SCHEDULE_VIEW_TIME_FORMAT_CONFIG, default=DEFAULT_SHOW_TIME_FORMAT,
+  help="strftime format for the start and end times, "
+       "e.g. '%Y-%m-%d %H:%M'.",
+)
 @
 
 The repeated literal could drift from the library's default, which
 would silently change the output of every [[view]] run; this test
-pins the two together (the test suite runs with an empty
-configuration, so the setting's fallback is what we see).
+pins the two together.
 <<test functions>>=
 def test_show_time_format_default_matches_library():
-  assert DEFAULT_SHOW_TIME_FORMAT \
+  assert SHOW_TIME_FORMAT.default \
     == nytid.schedules.DEFAULT_EVENT_TIME_FORMAT
 @
 
 Finally, CSV uses a configurable delimiter with tab as default.
 <<printing control options>>=
-delimiter: Annotated[str, delimiter_opt] = DEFAULT_SHOW_DELIMITER,
+delimiter: Annotated[str, delimiter_opt],
 <<argument and option definitions>>=
-delimiter_opt = typer.Option(help="Delimiter for CSV output. "
-                                  + config_hint("schedule.view.delimiter"))
+delimiter_opt = typer.Option(**SHOW_DELIMITER.opt_kwargs())
 @
 
 The [[--output]] option redirects CSV output to a named file.  Specifying
@@ -2281,8 +2260,9 @@ modules also call.
 The configuration keys follow the commands, so [[schedule.view.format]] sets
 the default of [[schedule view -f]] and [[todo.list.count]] that of
 [[todo list -n]].
-Settings stored under the old names keep working, as
-\cref{cli.utils.defaults.renamed} explains.
+Settings stored under the old names keep working, since each module tells
+[[typerconf]] what its keys were called before
+(\cref{sec:todo-list-defaults}).
 
 [[schedule]] has no separate listing, since what it reads is itself a list of
 events, so here [[list]] and [[ls]] are further names for [[view]].
@@ -2363,7 +2343,7 @@ ones for printing tables:
 \end{enumerate}
 <<subcommands>>=
 @cli.command(name="next")
-def next_cmd(<<argument for matching courses>> = ".*",
+def next_cmd(*, <<argument for matching courses>> = ".*",
              <<option for matching registers, default to mine>>,
              <<option for username to filter for>>,
              <<option for how far ahead to look>>,
@@ -2380,7 +2360,7 @@ def next_cmd(<<argument for matching courses>> = ".*",
   <<print every detail of the [[found]] events>>
 
 @cli.command(name="current")
-def current_cmd(<<argument for matching courses>> = ".*",
+def current_cmd(*, <<argument for matching courses>> = ".*",
                 <<option for matching registers, default to mine>>,
                 <<option for username to filter for>>,
                 <<options for external calendar sources>>,
@@ -2674,6 +2654,23 @@ def test_next_honours_todo_option(monkeypatch):
   assert without.stdout.startswith("Meeting\n")
 @
 
+Without the flag, the configuration decides, and the flag wins over it.
+<<test functions>>=
+def test_next_reads_the_todo_setting(monkeypatch, preserve_config):
+  monkeypatch.setattr(
+    schedule_module, "schedule_todo_events",
+    lambda user, end, occupied: [around_now("TODO: grade labs", 1)])
+  events = [around_now("Meeting", 2)]
+
+  SHOW_TODO.set(False)
+  configured, _ = run_with_events(monkeypatch, ["next"], events)
+  assert configured.exit_code == 0, configured.output
+  assert configured.stdout.startswith("Meeting\n")
+
+  given, _ = run_with_events(monkeypatch, ["next", "--todo"], events)
+  assert given.stdout.startswith("TODO: grade labs\n")
+@
+
 
 \section{Test setup}
 \label{cli.schedule.test-setup}
@@ -2695,32 +2692,37 @@ from unittest.mock import MagicMock
 import nytid.cli.schedule as schedule_module
 import nytid.schedules
 import nytid.signup.sheets
-from nytid.cli.utils import defaults
+import typerconf
 from nytid.cli.schedule import *
 
 <<test functions>>
 @
 
-An invalid configured output format should not poison the command
-signature at import time.  We reload the module under a fake config to
-exercise the same path that computes [[DEFAULT_SHOW_FORMAT]] in normal
-use.
+An invalid configured output format is read only when [[view]] runs
+without [[--format]], so it cannot break any other command, nor the
+import of the module.  It is then refused with an error naming the key,
+and [[--format]] gets past it.  A valid one reaches the
+command as the member.
+We use [[rich]] for that, since a format that is lost on the way makes the
+command print CSV, as [[csv]] would.
 <<test functions>>=
-def test_invalid_schedule_show_format_falls_back(monkeypatch):
-  fake = MagicMock()
+def test_configured_schedule_view_format(monkeypatch, preserve_config):
+  events = [around_now("Meeting", 2)]
+  typerconf.set(SCHEDULE_VIEW_FORMAT_CONFIG, "json")
+  refused, _ = run_with_events(monkeypatch, ["view", "--no-todo"], events)
+  assert refused.exit_code == 2
+  assert SCHEDULE_VIEW_FORMAT_CONFIG in refused.output
 
-  def fake_get(key):
-    if key == SCHEDULE_VIEW_FORMAT_CONFIG:
-      return "json"
-    raise KeyError(key)
+  given, _ = run_with_events(monkeypatch,
+                             ["view", "--no-todo", "-f", "rich"], events)
+  assert given.exit_code == 0, given.output
+  as_csv, _ = run_with_events(monkeypatch,
+                              ["view", "--no-todo", "-f", "csv"], events)
+  assert given.stdout != as_csv.stdout
 
-  fake.get.side_effect = fake_get
-  monkeypatch.setattr(defaults.typerconf, "Config", lambda: fake)
-  defaults._reset_cache()
-  reloaded = importlib.reload(schedule_module)
-  try:
-    assert reloaded.DEFAULT_SHOW_FORMAT == reloaded.OutputFormat.table
-  finally:
-    defaults._reset_cache()
-    importlib.reload(schedule_module)
+  SHOW_FORMAT.set("rich")
+  configured, _ = run_with_events(monkeypatch, ["view", "--no-todo"],
+                                  events)
+  assert configured.exit_code == 0, configured.output
+  assert configured.stdout == given.stdout
 @

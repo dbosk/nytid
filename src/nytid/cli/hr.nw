@@ -55,8 +55,7 @@ import logging
 import pathlib
 import sys
 import typer
-import typerconf as config
-from nytid.cli.utils.defaults import default, config_hint
+import typerconf
 from typing import Annotated
 
 import operator
@@ -1340,15 +1339,49 @@ def get_all_periods():
   return periods
 @
 
-We try to read the periods from the config.
-If it doesn't exist, we simply set it to an empty dictionary.
+The periods are stored in the config, each as its start and end date, so
+[[hr.amanuensis.periods.25/26-1.start]] is the first day of the period
+[[25/26-1]].
+They are a family of settings, whose members are the dates.
+Declaring them, rather than reading the whole object, lets [[nytid config]]
+set or show one date, and refuse a date that is not one, which is also what
+we read: a mistyped date gives a warning naming the key, and that date is
+left out of the period.
+We find the dates that the config holds as the family's members.
 <<read [[periods]] from config>>=
+periods = {}
 try:
-  periods = config.get(PERIODS_CONFIG)
-except KeyError:
-  periods = {}
+  members = PERIODS.members()
+except typerconf.SettingError as err:
+  typerconf.warn_once(f"{err}; no periods are read")
+  members = []
+for member in members:
+  name, _, end = member.rpartition(".")
+  value = PERIODS[member].get_or_default()
+  if value is not None:
+    periods.setdefault(name, {})[end] = value
 <<constants>>=
 PERIODS_CONFIG = "hr.amanuensis.periods"
+
+def period_date(value):
+  """
+  Returns `value`, a date as YYYY-MM-DD, in that form; raises ValueError
+  if it is not one.
+  """
+  return datetime.date.fromisoformat(str(value)).isoformat()
+
+def check_period_member(name, value, conf):
+  """
+  Raises ValueError unless `name` is the start or end of a period.
+  """
+  if name.rpartition(".")[2] not in ("start", "end"):
+    raise ValueError("a period has only a start and an end")
+
+PERIODS = typerconf.setting_family(
+  PERIODS_CONFIG, type=period_date, validate=check_period_member,
+  help="The first (start) or last (end) date, YYYY-MM-DD, of a period "
+       "for amanuensis contracts; set by nytid hr periods set.",
+)
 @
 
 Now we can reuse that function when implementing [[get_period]].
@@ -1370,21 +1403,50 @@ def get_period(period):
 @
 
 Finally, we want to implement [[set_period]].
-We want to store the periods in the config.
-We first read in the current config.
-Then we update the dictionary.
-We do this in case we use [[set]] to update an existing period.
-Finally, we write the config back.
-This way, we don't loose any existing periods.
+Each date is a setting of its own, so we store the two, and the other
+periods are left as they are.
 <<helper functions>>=
 def set_period(period, start, end):
   """
   Sets the start and end dates for the given period.
   """
-  periods = get_all_periods()
-  periods[period] = {"start": start.date().isoformat(),
-                     "end": end.date().isoformat()}
-  config.set(PERIODS_CONFIG, periods)
+  PERIODS[f"{period}.start"].set(start.date().isoformat())
+  PERIODS[f"{period}.end"].set(end.date().isoformat())
+@
+
+Let's verify that the periods are read back as they were set, that a
+period's dates are the only members there are, and that a date that is
+none is left out with a warning.
+<<test functions>>=
+def test_periods_round_trip(preserve_config, caplog):
+  start = datetime.datetime(2025, 8, 25)
+  set_period("25/26-1", start, datetime.datetime(2025, 10, 26))
+  set_period("25/26-2", start, datetime.datetime(2026, 1, 18))
+  assert get_all_periods() == {
+    "25/26-1": {"start": "2025-08-25", "end": "2025-10-26"},
+    "25/26-2": {"start": "2025-08-25", "end": "2026-01-18"},
+  }
+  with pytest.raises(typerconf.SettingError):
+    PERIODS["25/26-1.middle"].set("2025-09-01")
+
+  typerconf.set(f"{PERIODS_CONFIG}.25/26-1.end", "26 October")
+  assert get_all_periods()["25/26-1"] == {"start": "2025-08-25"}
+  assert "25/26-1.end" in caplog.text
+@
+
+The periods are read when [[nytid hr]] builds its commands, since the 
+[[--period]] option offers them as its choices.
+A configuration file that cannot be read must therefore not stop the import: 
+the whole [[hr]] group would be missing from [[nytid]], with no word of why.
+So there are no periods then, and a warning names the file; the commands 
+that read the file report it again.
+<<test functions>>=
+def test_periods_from_a_file_that_cannot_be_read(preserve_config, caplog,
+                                                 monkeypatch):
+  monkeypatch.setattr(typerconf, "WARNED", type(typerconf.WARNED)())
+  preserve_config.write_text("not JSON")
+  assert get_all_periods() == {}
+  assert f"{preserve_config} could not be decoded" in caplog.text
 @
 
 
@@ -1521,7 +1583,7 @@ This way we can easily calculate what has changed later to track
 We let the [[create]] command generate a contract for an amanuensis.
 <<subcommands>>=
 @amanuensis.command(name="create")
-def cli_amanuens_create(<<option for TAs to filter for>>,
+def cli_amanuens_create(*, <<option for TAs to filter for>>,
                         <<default options for period>>,
                         <<default options for start, end dates>>,
                         <<default option for pushing dates forward>>,
@@ -1589,28 +1651,46 @@ add [[--xlsx-format]] to choose the naming.
 The default is the [[username]] format, so existing invocations behave
 exactly as before, and since a department's convention rarely changes
 the default can be set once in the configuration.
+The option is built from the setting, as [[todo list]]'s format is
+(\cref{sec:todo-list-defaults}), callback left out, so the command reads the
+key when the option is not given, and refuses a format it does not know.
+The option takes a format's name in any case, [[--xlsx-format tcs]] as
+well as [[TCS]], so the setting's type does too, and gives the name as the
+format spells it.
+Since the option has no default of its own, the parameters of the command
+are keyword-only, which Python requires of a parameter without a default
+after those with one.
 <<option [[xlsx]] to export the planning spreadsheet>>=
 xlsx: Annotated[bool, xlsx_opt] = False,
-xlsx_format: Annotated[XlsxFormat, xlsx_format_opt] = DEFAULT_XLSX_FORMAT
+xlsx_format: Annotated[XlsxFormat, xlsx_format_opt]
 <<constants>>=
 class XlsxFormat(str, Enum):
   username = "username"
   TCS = "TCS"
+
+def xlsx_format_name(value):
+  """Returns the name of the format `value` names, in any case."""
+  for xlsx_format in XlsxFormat:
+    if str(value).lower() == xlsx_format.value.lower():
+      return xlsx_format.value
+  return XlsxFormat(value).value
 <<argument and option definitions>>=
 xlsx_opt = typer.Option(help="Export planning spreadsheet for each "
                              "amanuensis. See --xlsx-format for how the "
                              "files are named.")
 XLSX_FORMAT_CONFIG = "hr.amanuensis.xlsx_format"
-DEFAULT_XLSX_FORMAT = default(XLSX_FORMAT_CONFIG,
-                              XlsxFormat.username, XlsxFormat)
-xlsx_format_opt = typer.Option(help="How to name the --xlsx files: "
-                                    "`username` gives "
-                                    "<username>-<timestamp>.xlsx; "
-                                    "`TCS` gives "
-                                    "Förnamn_Efternamn_<course>_P<n>.xlsx "
-                                    "as the TCS department requires. "
-                                    + config_hint("hr.amanuensis.xlsx_format"),
-                               case_sensitive=False)
+XLSX_FORMAT = typerconf.setting(
+  XLSX_FORMAT_CONFIG,
+  type=xlsx_format_name,
+  default="username",
+  help="How to name the --xlsx files: `username` gives "
+       "<username>-<timestamp>.xlsx; `TCS` gives "
+       "Förnamn_Efternamn_<course>_P<n>.xlsx "
+       "as the TCS department requires.",
+)
+xlsx_format_opt = typer.Option(
+  case_sensitive=False,
+  **{**XLSX_FORMAT.opt_kwargs(), "callback": None})
 @
 
 \subsection{Default arguments for user regex}
@@ -1723,14 +1803,14 @@ In that case, we want to separate the output with a newline.
 first_print = True
 csvout = csv.writer(sys.stdout, delimiter=delimiter)
 <<option for CSV delimiter>>=
-delimiter: Annotated[str,
-                     delimiter_opt] = DEFAULT_TIMESHEETS_DELIMITER
+delimiter: Annotated[str, delimiter_opt]
 <<argument and option definitions>>=
 HR_TIMESHEETS_DELIMITER_CONFIG = "hr.timesheets.delimiter"
-DEFAULT_TIMESHEETS_DELIMITER = default(
-    HR_TIMESHEETS_DELIMITER_CONFIG, "\t", str)
-delimiter_opt = typer.Option(help="Delimiter to use in CSV output. "
-                                  + config_hint("hr.timesheets.delimiter"))
+TIMESHEETS_DELIMITER = typerconf.setting(
+  HR_TIMESHEETS_DELIMITER_CONFIG, default="\t",
+  help="Delimiter to use in CSV output.",
+)
+delimiter_opt = typer.Option(**TIMESHEETS_DELIMITER.opt_kwargs())
 <<print [[amanuensis]] data for [[user]]>>=
 if first_print:
   first_print = False
@@ -1823,12 +1903,16 @@ rejects a timezone-aware datetime with \enquote{Cannot convert to Excel}.
 [[.date()]] yields a plain [[datetime.date]] the cell accepts --- which also
 matches what the cell means: an employment period has day resolution, so a
 (midnight) time component would be noise.
+
+The course responsible on the sheet is the user, from the personal config
+(\cref{sec:home-me}), or empty if it does not say.
 <<write [[user]]'s planning spreadsheet>>=
 if xlsx:
   <<resolve [[user]] to a Canvas display name>>
   <<let [[user_booked_by_course]] be [[booked_by_course]] for [[user]]>>
+  responsible_name = home.me("name") or ""
   course_rows = amanuensis_course_rows(user, user_booked_by_course, courses,
-                                       default_course_responsible)
+                                       responsible_name)
   output = amanuensis_xlsx_filename(xlsx_format, user, sheet_user,
                                     courses, period, start)
   timesheet.make_amanuensis_xlsx(
@@ -1837,7 +1921,7 @@ if xlsx:
       start=start.date(),
       end=end.date(),
       course_rows=course_rows,
-      responsible=(default_course_responsible, default_email),
+      responsible=(responsible_name, home.me("email") or ""),
       output=output)
 @
 
@@ -2215,21 +2299,44 @@ with open(path / filename, "w") as outfile:
             indent=2)
 @
 
+\subsection{The thresholds for a contract}%
+\label{sec:hr-thresholds}
+
+Whether bookings give a contract at all is decided by
+[[compute_amanuensis_data]], with a lowest percentage of full time and a
+fewest number of days, two settings that the library declares itself
+(\cref{sec:hr-thresholds-library}).
+We import the library only when a command runs, to keep [[nytid]] quick to
+start, so here we only name it as the module that declares the two keys.
+[[nytid config]] then imports it when it lists the settings or is asked
+about one of the two.
+<<constants>>=
+typerconf.declared_in(
+  "nytid.signup.hr",
+  names=["hr.amanuensis_min_percentage", "hr.amanuensis_min_days"])
+@
+
 \subsection{Configuring the path for storing contracts}
 
 We want to store the contracts that we generate somewhere.
 We'll let the user configure this location in the config.
-<<imports>>=
-import typerconf
+The setting has no default, so that we can tell the user that the contracts
+go to the working directory, and how to set another, rather than storing
+them there silently.
 <<constants>>=
 AMANUENSIS_CONTRACT_PATH = "hr.amanuensis.contract_dir"
+CONTRACT_DIR = typerconf.setting(
+  AMANUENSIS_CONTRACT_PATH,
+  help="The directory where amanuensis contracts are stored.",
+)
 <<set [[path]] to configured path for storing contracts>>=
-try:
-  path = pathlib.Path(typerconf.get(AMANUENSIS_CONTRACT_PATH))
-except KeyError as err:
+configured = CONTRACT_DIR.get_or_default()
+if configured is None:
   logging.warning(f"Can't find {AMANUENSIS_CONTRACT_PATH} in config, "
                   f"storing contract data in `{path}`. Set by running "
                   f"`nytid config {AMANUENSIS_CONTRACT_PATH} -s <path>`.")
+else:
+  path = pathlib.Path(configured)
 @
 
 
@@ -2500,12 +2607,8 @@ def _write_contract(path, user, created, start, end, events=None,
     json.dump(contract, outfile)
 
 def _contract_dirs(monkeypatch, contracts_path):
-  import typerconf
-  def mock_config_get(key):
-    if key == "hr.amanuensis.contract_dir":
-      return str(contracts_path)
-    raise KeyError(key)
-  monkeypatch.setattr(typerconf, "get", mock_config_get)
+  use_config(contracts_path,
+             {"hr.amanuensis.contract_dir": str(contracts_path)})
 
 P1 = ("2025-08-25T00:00:00+02:00", "2025-10-26T00:00:00+01:00")
 P2 = ("2025-10-27T00:00:00+01:00", "2026-01-18T00:00:00+01:00")
@@ -2610,8 +2713,9 @@ def contract_data(user, events, removed_events, start, end, **kwargs):
                                          low_percentage=0, min_days=0)
     if user in removed:
       hours -= removed[user][2]
-    low_percentage = kwargs.get("low_percentage",
-                                hr.AMANUENSIS_MIN_PERCENTAGE)
+    low_percentage = kwargs.get("low_percentage")
+    if low_percentage is None:
+      low_percentage = hr.MIN_PERCENTAGE.get_or_default()
     if hr.compute_percentage(start, end, hours) < low_percentage:
       return None
   return start, end, hours
@@ -2984,19 +3088,13 @@ def _erin_scenario(tmp_path, monkeypatch, p1_regex="DD1310"):
   and a sign-up sheet with an extra session and enough P2 sessions for a
   contract. Returns (kept, missed, extra) rows.
   """
-  import typerconf
   from nytid.cli import hr as hrcli
 
   contracts_dir = tmp_path / "contracts"
   contracts_dir.mkdir()
   timesheets_dir = tmp_path / "timesheets"
-  def mock_config_get(key):
-    if key == "hr.amanuensis.contract_dir":
-      return str(contracts_dir)
-    if key == "hr.timesheets.timesheets_dir":
-      return str(timesheets_dir)
-    raise KeyError(key)
-  monkeypatch.setattr(typerconf, "get", mock_config_get)
+  use_config(tmp_path, {"hr.amanuensis.contract_dir": str(contracts_dir),
+                        "hr.timesheets.timesheets_dir": str(timesheets_dir)})
 
   kept = _row("2025-09-01 10:00", "2025-09-01 12:00")
   missed = _row("2025-09-08 10:00", "2025-09-08 12:00")
@@ -3420,7 +3518,7 @@ Particularly, we might have generated several versions, we want to show the
 currently valid one for each TA.
 <<subcommands>>=
 @amanuensis.command(name="view")
-def cli_amanuens_view(<<argument [[user_regex]] to match TAs>> = ".*",
+def cli_amanuens_view(*, <<argument [[user_regex]] to match TAs>> = ".*",
                       <<option to output detailed user data>> = False,
                       <<option to include event summary>> = True,
                       <<option for CSV delimiter>>,
@@ -3453,13 +3551,14 @@ user_regex_arg = typer.Argument(help="Regex to match TAs' usernames that "
 
 This is similar as above, we just give a different warning message.
 <<let [[contracts_path]] be the configured path for storing contracts>>=
-try:
-  contracts_path = pathlib.Path(typerconf.get(AMANUENSIS_CONTRACT_PATH))
-except KeyError as err:
+configured = CONTRACT_DIR.get_or_default()
+if configured is None:
   logging.warning(f"Can't find {AMANUENSIS_CONTRACT_PATH} in config, "
                   f"looking for contract data in `./`. Set by running "
                   f"`nytid config {AMANUENSIS_CONTRACT_PATH} -s <path>`.")
   contracts_path = pathlib.Path("./")
+else:
+  contracts_path = pathlib.Path(configured)
 @
 
 \subsection{Finding the valid contracts}\label{contract-filtering}
@@ -4552,9 +4651,15 @@ cli_amanuens_create(
   detailed=detailed,
   event_summary=event_summary,
   draft=True,
+  xlsx_format=XlsxFormat.username,
   delimiter=delimiter
 )
 @
+
+The command's options without a default of their own, those built from a
+setting, must be given in such a call, since [[typer]] is not there to read
+the setting.
+The draft writes no planning spreadsheet, so its naming does not matter.
 
 The contract stores the course regex it was created with.
 The regex, not the list of courses it matched, is what the user asked
@@ -4974,7 +5079,7 @@ Apart from the courses and users, we need the start and end dates to filter
 what to include in the time sheet.
 <<subcommands>>=
 @timesheets.command(name="generate")
-def cli_generate_timesheets(<<option for TAs to filter for>>,
+def cli_generate_timesheets(*, <<option for TAs to filter for>>,
       <<default options for start, end dates>>,
       <<options for time sheet data>>,
       <<argument for matching courses>> = ".*",
@@ -5060,20 +5165,21 @@ def filter_summarized_events_by_date(events, start_date=None, end_date=None):
 
 We want to add different options to affect the rest of the processing.
 <<option [[diff]] to generate only when there's a difference in salary>>=
-diff: Annotated[bool, diff_opt] = DEFAULT_TIMESHEETS_DIFF
+diff: Annotated[bool, diff_opt]
 <<argument and option definitions>>=
 HR_TIMESHEETS_DIFF_CONFIG = "hr.timesheets.diff"
-DEFAULT_TIMESHEETS_DIFF = default(
-    HR_TIMESHEETS_DIFF_CONFIG, True, bool)
-diff_opt = typer.Option(help="diff: Only generate time sheets when there's a "
-                             "difference in salary. "
-                             "no-diff: Always generate time sheets when there "
-                             "are changes, even if there is no change in "
-                             "salary to be paid. "
-                             "(E.g. it's a change of dates.) "
-                             "No time sheets will be generated if there "
-                             "are no new events. "
-                             + config_hint("hr.timesheets.diff"))
+TIMESHEETS_DIFF = typerconf.setting(
+  HR_TIMESHEETS_DIFF_CONFIG, type=bool, default=True,
+  help="diff: Only generate time sheets when there's a "
+       "difference in salary. "
+       "no-diff: Always generate time sheets when there "
+       "are changes, even if there is no change in "
+       "salary to be paid. "
+       "(E.g. it's a change of dates.) "
+       "No time sheets will be generated if there "
+       "are no new events.",
+)
+diff_opt = typer.Option(**TIMESHEETS_DIFF.opt_kwargs())
 @
 
 By default, we output to stdout for quick previewing.
@@ -5600,25 +5706,23 @@ timesheet.make_xlsx(personnummer,
                       if sign else None,
                     output=output_filename)
 <<options for time sheet data>>=
-course_responsible: Annotated[str, course_responsible_opt]
-  = default_course_responsible,
-course_responsible_email: Annotated[str, course_responsible_email_opt]
-  = default_email,
-course_responsible_signature: Annotated[pathlib.Path,
-                                        course_responsible_signature_opt]
-  = default_signature_file,
-manager: Annotated[str, manager_opt] = default_manager,
-organization: Annotated[str, org_opt] = default_organization,
-project: Annotated[str, project_opt] = default_project
+course_responsible: Annotated[Optional[str], course_responsible_opt],
+course_responsible_email: Annotated[Optional[str],
+                                    course_responsible_email_opt],
+course_responsible_signature: Annotated[Optional[pathlib.Path],
+                                        course_responsible_signature_opt],
+manager: Annotated[str, manager_opt],
+organization: Annotated[str, org_opt],
+project: Annotated[str, project_opt]
 <<option [[sign]] to include a signature>>=
-sign: Annotated[bool, sign_opt] = DEFAULT_TIMESHEETS_SIGN
+sign: Annotated[bool, sign_opt]
 <<argument and option definitions>>=
 HR_TIMESHEETS_SIGN_CONFIG = "hr.timesheets.sign"
-DEFAULT_TIMESHEETS_SIGN = default(
-    HR_TIMESHEETS_SIGN_CONFIG, True, bool)
-sign_opt = typer.Option(help="Include the course responsible's "
-                             "signature. "
-                             + config_hint("hr.timesheets.sign"))
+TIMESHEETS_SIGN = typerconf.setting(
+  HR_TIMESHEETS_SIGN_CONFIG, type=bool, default=True,
+  help="Include the course responsible's signature.",
+)
+sign_opt = typer.Option(**TIMESHEETS_SIGN.opt_kwargs())
 @
 
 We construct the filename from the TA's username.
@@ -5640,69 +5744,34 @@ else:
 \subsection{Default values for the time sheet}
 
 The default values for all those parameters can be set in the configuration.
-We don't want to emit any warnings with hints to set the configuration, because 
-those would be all over the place (when autocompleting, when running the help, 
-etc.).
-So we'll add the hint for configuration to the help texts.
-<<argument and option definitions>>=
-course_responsible_opt = typer.Option(help="The course responsible's name; "
-                                           <<config default name>>)
-<<set [[default_course_responsible]]>>
-course_responsible_email_opt = typer.Option(help="The course responsible's "
-                                                 "email; "
-                                                 <<config default email>>)
-<<set [[default_email]]>>
-course_responsible_signature_opt = typer.Option(help="Path to a picture of "
-                                                     "the course "
-                                                     "responsible's "
-                                                     "signature; "
-                                                     <<config signature>>)
-<<set [[default_signature_file]]>>
-manager_opt = typer.Option(help="The manager's name; "
-                                <<config manager>>)
-<<set [[default_manager]]>>
-org_opt = typer.Option(help="The organization code for accounting; "
-                            <<config organization>>)
-<<set [[default_organization]]>>
-project_opt = typer.Option(help="The project number for accounting; "
-                                <<config project>>)
-<<set [[default_project]]>>
-@
+Each option is built from its setting, so the command reads the key when the
+option is not given, and [[--help]] names the key instead of a value: a value
+read when the help is built would be read by every run of [[nytid]], also
+when completing a command line.
 
 \subsubsection{The course responsible}
 
 It's the role of the course responsible to sign these time sheets.
 So the course responsible will be the current user and that's where we'll want 
-to get this information from: the personal config.
-<<how to set the value>>=
-If no default is set, we try to extract the value from the courses' config. "
-"You can set the default by running `nytid config ...` or "
-"`nytid courses config <course>
-<<config default name>>=
-"<<how to set the value>> me.name -s <name>`."
-<<config default email>>=
-"<<how to set the value>> me.email -s <email>`."
-<<config signature>>=
-"<<how to set the value>> me.signature -s <path>`."
-@
-
-This means that we can set the values by reading those values out of the 
-config, if they exist, otherwise we'll use [[None]].
-<<set [[default_course_responsible]]>>=
-try:
-  default_course_responsible = typerconf.get("me.name")
-except KeyError:
-  default_course_responsible = ""
-<<set [[default_email]]>>=
-try:
-  default_email = typerconf.get("me.email")
-except KeyError:
-  default_email = ""
-<<set [[default_signature_file]]>>=
-try:
-  default_signature_file = pathlib.Path(typerconf.get("me.signature"))
-except KeyError:
-  default_signature_file = None
+to get this information from: the personal config, the keys [[me.name]],
+[[me.email]] and [[me.signature]] (\cref{sec:home-me}).
+We keep the settings' keys and say what the value is for here.
+The signature is a path, which [[typer]] turns into a [[pathlib.Path]] before
+the setting's check would see it, and the check takes only text, so that
+option leaves the check out.
+<<argument and option definitions>>=
+course_responsible_opt = typer.Option(**{
+  **home.ME["name"].opt_kwargs(),
+  "help": "The course responsible's name."})
+course_responsible_email_opt = typer.Option(**{
+  **home.ME["email"].opt_kwargs(),
+  "help": "The course responsible's email."})
+course_responsible_signature_opt = typer.Option(**{
+  **home.ME["signature"].opt_kwargs(),
+  "help": "Path to a picture of the course responsible's signature.",
+  "callback": None})
+<<imports>>=
+from nytid import home
 @
 
 \subsubsection{The manager and accounting}
@@ -5711,18 +5780,32 @@ The manager and accounting depends on where the course is given.
 However, it's usually strongly related to where the course responsible works.
 So we can have a default value for the manager and accounting for the user in 
 their personal config.
-<<config manager>>=
-"<<how to set the value>> hr.manager -s <name>`."
-<<set [[default_manager]]>>=
-default_manager = default("hr.manager", "", str)
-<<config organization>>=
-"<<how to set the value>> hr.organization -s <code>`."
-<<set [[default_organization]]>>=
-default_organization = default("hr.organization", "", str)
-<<config project>>=
-"<<how to set the value>> hr.project -s <code>`."
-<<set [[default_project]]>>=
-default_project = default("hr.project", "", str)
+Without one, each is empty text: the time sheet writes the manager after a
+fixed text, which [[None]] cannot be added to.
+The defaults are functions returning the empty text, only so that
+[[--help]] says \enquote{else its default}; an empty default would be
+shown as nothing at all after \enquote{else}.
+<<constants>>=
+def empty_text():
+  """Returns the empty text, the default of a setting that may be empty."""
+  return ""
+
+MANAGER = typerconf.setting(
+  "hr.manager", default=empty_text,
+  help="The manager's name, for time sheets, unless the courses' "
+       "configs agree on another.")
+ORGANIZATION = typerconf.setting(
+  "hr.organization", default=empty_text,
+  help="The organization code for accounting, for time sheets, unless "
+       "the courses' configs agree on another.")
+PROJECT = typerconf.setting(
+  "hr.project", default=empty_text,
+  help="The project number for accounting, for time sheets, unless the "
+       "courses' configs agree on another.")
+<<argument and option definitions>>=
+manager_opt = typer.Option(**MANAGER.opt_kwargs())
+org_opt = typer.Option(**ORGANIZATION.opt_kwargs())
+project_opt = typer.Option(**PROJECT.opt_kwargs())
 @
 
 It doesn't make sense to extract these from the course, since the pattern might 
@@ -5754,6 +5837,29 @@ if len(set(orgs)) == 1:
   organization = orgs[0]
 if len(set(projects)) == 1:
   project = projects[0]
+@
+
+A time sheet must still be made when neither the personal config nor the
+courses name a manager: the sheet writes the manager after a fixed text,
+so the manager must be text, if empty.
+We generate frank's hourly sheet as an xlsx file, with no Canvas to look
+him up in, and with no [[hr.*]] keys but the directories.
+<<test functions>>=
+def test_timesheet_xlsx_without_manager_organization_or_project(
+    tmp_path, monkeypatch):
+  from typer.testing import CliRunner
+  from nytid.cli import hr as hrcli
+  _erin_scenario(tmp_path, monkeypatch)
+  def no_canvas(*args, **kwargs):
+    raise RuntimeError("no Canvas in the tests")
+  monkeypatch.setattr(hrcli, "get_canvas_user", no_canvas)
+
+  result = CliRunner().invoke(hrcli.cli, [
+    "timesheets", "generate", "DD1310", "--user", "frank",
+    "--end", "2025-10-26", "--excel"])
+
+  assert result.exit_code == 0, result.output
+  assert (tmp_path / "timesheet-frank.xlsx").exists()
 @
 
 \subsection{Summarize the events for a TA}\label{sec:summarize-user}
@@ -6242,8 +6348,14 @@ user carrying a [[sortable_name]] (the field that exists in production,
 rather than [[__str__]]), one matched course, and a configured period
 containing the contract's start, and check the exact filename the
 department asked for.
+The format comes from the option or, without it, from the configuration,
+so we run both, and the configuration in lower case too, as the option
+takes it.
 <<test functions>>=
-def test_cli_amanuens_create_xlsx_tcs_filename(tmp_path, monkeypatch):
+@pytest.mark.parametrize("configured, name",
+                         [(False, "TCS"), (True, "TCS"), (True, "tcs")])
+def test_cli_amanuens_create_xlsx_tcs_filename(tmp_path, monkeypatch,
+                                               configured, name):
   """--xlsx-format TCS names the file Förnamn_Efternamn_course_Pn.xlsx."""
   import typerconf
   from typer.testing import CliRunner
@@ -6278,10 +6390,15 @@ def test_cli_amanuens_create_xlsx_tcs_filename(tmp_path, monkeypatch):
                 100.0)})
 
   monkeypatch.chdir(tmp_path)
+  if configured:
+    use_config(tmp_path, {XLSX_FORMAT_CONFIG: name})
+    format_option = []
+  else:
+    format_option = ["--xlsx-format", name]
   result = CliRunner().invoke(
     hrcli.cli,
     ["amanuensis", "create", "--draft", "--xlsx", "--no-detailed",
-     "--xlsx-format", "TCS"])
+     *format_option])
 
   assert result.exit_code == 0, result.output
   assert (tmp_path / "Emma_Riese_prgwv26_P4.xlsx").exists()
@@ -6537,9 +6654,8 @@ def store_timesheet(timesheets_dir, user, added_events, removed_events):
 
 The directory that receives them is a configuration key, so it can be
 absent.
-[[typerconf.get]] answers an unset key with [[KeyError]], which on a
-fresh install turns the first run of both [[generate]] and [[view]] into
-a traceback over something the user could trivially fix.
+On a fresh install that must not turn the first run of both [[generate]]
+and [[view]] into a traceback over something the user could trivially fix.
 The amanuensis commands earlier in this file already settled how to
 handle that: warn, quote the [[nytid config]] invocation that sets the
 key, and fall back to the working directory.
@@ -6556,15 +6672,19 @@ def timesheets_directory():
   Returns the configured directory for time sheet data as a pathlib.Path.
   Falls back to `./` with a warning when the key isn't configured.
   """
-  try:
-    return pathlib.Path(typerconf.get(TIMESHEETS_DIR_PATH))
-  except KeyError:
+  configured = TIMESHEETS_DIR.get_or_default()
+  if configured is None:
     logging.warning(f"Can't find {TIMESHEETS_DIR_PATH} in config, "
                     f"using `./`. Set by running "
                     f"`nytid config {TIMESHEETS_DIR_PATH} -s <path>`.")
     return pathlib.Path("./")
+  return pathlib.Path(configured)
 <<constants>>=
 TIMESHEETS_DIR_PATH = "hr.timesheets.timesheets_dir"
+TIMESHEETS_DIR = typerconf.setting(
+  TIMESHEETS_DIR_PATH,
+  help="The directory where the data of generated time sheets is stored.",
+)
 @
 
 The value is the same for every TA, so we look it up once, before the
@@ -6577,19 +6697,15 @@ Let's verify both halves.
 The fallback must survive an unconfigured key, and the store must survive
 a directory that doesn't exist yet.
 <<test functions>>=
-def test_timesheets_directory_falls_back_when_unconfigured(monkeypatch):
-  import typerconf
-
-  def unset(key):
-    raise KeyError(key)
-
-  monkeypatch.setattr(typerconf, "get", unset)
+def test_timesheets_directory_falls_back_when_unconfigured(tmp_path,
+                                                           caplog):
+  use_config(tmp_path, {})
 
   assert timesheets_directory() == pathlib.Path("./")
+  assert TIMESHEETS_DIR_PATH in caplog.text
 
-def test_timesheets_directory_uses_config(monkeypatch, tmp_path):
-  import typerconf
-  monkeypatch.setattr(typerconf, "get", lambda key: str(tmp_path))
+def test_timesheets_directory_uses_config(tmp_path):
+  use_config(tmp_path, {TIMESHEETS_DIR_PATH: str(tmp_path)})
 
   assert timesheets_directory() == tmp_path
 
@@ -6644,7 +6760,7 @@ generated time sheets for a TA.
 We let this command just print a summary of each time sheet.
 <<subcommands>>=
 @timesheets.command(name="view")
-def cli_view_timesheets(<<argument [[user_regex]] to match TAs>> = ".*",
+def cli_view_timesheets(*, <<argument [[user_regex]] to match TAs>> = ".*",
                         <<option [[reverse]] to adjust sort order>>,
                         <<option [[all]] to show all timesheets>>,
                         <<option for CSV delimiter>>,
@@ -6773,10 +6889,9 @@ and that neither group advertises its alias.
 <<test functions>>=
 def test_timesheets_show_alias_runs_view(tmp_path, monkeypatch):
   """`timesheets show` is `timesheets view` under another name."""
-  import typerconf
   from typer.testing import CliRunner
   from nytid.cli import hr as hrcli
-  monkeypatch.setattr(typerconf, "get", lambda key: str(tmp_path))
+  use_config(tmp_path, {TIMESHEETS_DIR_PATH: str(tmp_path)})
   store_timesheet(tmp_path, "erin", [{"event": "Lab 1"}], [])
 
   viewed = CliRunner().invoke(hrcli.cli, ["timesheets", "view", "erin"])
@@ -6861,9 +6976,8 @@ def employment_storage():
   `hr.employment.employment_dir`; falls back to `./` with a warning
   when the key isn't configured.
   """
-  try:
-    path = typerconf.get(EMPLOYMENT_DIR_PATH)
-  except KeyError:
+  path = EMPLOYMENT_DIR.get_or_default()
+  if path is None:
     logging.warning(f"Can't find {EMPLOYMENT_DIR_PATH} in config, "
                     f"using `./`. Set by running "
                     f"`nytid config {EMPLOYMENT_DIR_PATH} -s <path>`.")
@@ -6871,6 +6985,10 @@ def employment_storage():
   return storage.open_root(str(path))
 <<constants>>=
 EMPLOYMENT_DIR_PATH = "hr.employment.employment_dir"
+EMPLOYMENT_DIR = typerconf.setting(
+  EMPLOYMENT_DIR_PATH,
+  help="The directory where employment records are stored.",
+)
 <<imports>>=
 from nytid import storage
 @
@@ -6879,19 +6997,13 @@ The fallback mirrors [[timesheets_directory]]: warn, quote the
 [[nytid config]] invocation that sets the key, and use the working
 directory rather than crash on a fresh install.
 <<test functions>>=
-def test_employment_storage_falls_back_when_unconfigured(monkeypatch):
-  import typerconf
-
-  def unset(key):
-    raise KeyError(key)
-
-  monkeypatch.setattr(typerconf, "get", unset)
+def test_employment_storage_falls_back_when_unconfigured(tmp_path):
+  use_config(tmp_path, {})
 
   assert employment_storage().path == pathlib.Path("./")
 
-def test_employment_storage_uses_config(monkeypatch, tmp_path):
-  import typerconf
-  monkeypatch.setattr(typerconf, "get", lambda key: str(tmp_path))
+def test_employment_storage_uses_config(tmp_path):
+  use_config(tmp_path, {EMPLOYMENT_DIR_PATH: str(tmp_path)})
 
   assert employment_storage().path == tmp_path
 @
@@ -7037,6 +7149,11 @@ A month-day key matches the actual semantics and needs no per-year
 maintenance.
 When the key is unset, new records get no expiry, which keeps the
 one-time interpretation for anyone who doesn't need staleness.
+The setting's type checks that the value is a month and a day, so that
+[[nytid config]] refuses one that is not, and a value in the file that is
+not gives a warning naming the key, and no expiry.
+The 29th of February passes the check, but has no next occurrence in most
+years, which we still have to catch when we compute the date.
 <<helper functions>>=
 def default_valid_until(today=None):
   """
@@ -7050,12 +7167,12 @@ def default_valid_until(today=None):
   if today is None:
     today = datetime.date.today()
 
-  reset = default(EMPLOYMENT_RESET_DATE, None)
+  reset = RESET_DATE.get_or_default()
   if not reset:
     return None
 
+  month, day = map(int, reset.split("-"))
   try:
-    month, day = map(int, str(reset).split("-"))
     candidate = datetime.date(today.year, month, day)
     if candidate <= today:
       candidate = datetime.date(today.year + 1, month, day)
@@ -7067,25 +7184,38 @@ def default_valid_until(today=None):
   return candidate
 <<constants>>=
 EMPLOYMENT_RESET_DATE = "hr.employment.reset_date"
+
+def month_day(value):
+  """
+  Returns `value`, a month and a day as MM-DD, in that form; raises
+  ValueError if it is not one.
+  """
+  month, day = map(int, str(value).split("-"))
+  datetime.date(2000, month, day)
+  return f"{month:02d}-{day:02d}"
+
+RESET_DATE = typerconf.setting(
+  EMPLOYMENT_RESET_DATE, type=month_day,
+  help="The month and day, MM-DD, when HR forgets the employment "
+       "records; new records expire at its next occurrence.",
+)
 @
 
 The interesting case is the year boundary: reporting in May expires
 this year's first of July, while reporting in August expires next
 year's.
-[[default]] reads the cached personal config, so the tests substitute
-it rather than the config file:
+The tests write the key into a configuration of their own.
 <<test functions>>=
-def test_default_valid_until_unset(monkeypatch):
-  from nytid.cli import hr as hrcli
-  monkeypatch.setattr(hrcli, "default",
-                      lambda key, fallback, cast=None: fallback)
-
+def test_default_valid_until_unset(tmp_path, caplog):
+  use_config(tmp_path, {})
   assert default_valid_until() is None
 
-def test_default_valid_until_year_boundary(monkeypatch):
-  from nytid.cli import hr as hrcli
-  monkeypatch.setattr(hrcli, "default",
-                      lambda key, fallback, cast=None: "07-01")
+  use_config(tmp_path, {EMPLOYMENT_RESET_DATE: "first of July"})
+  assert default_valid_until() is None
+  assert EMPLOYMENT_RESET_DATE in caplog.text
+
+def test_default_valid_until_year_boundary(tmp_path):
+  use_config(tmp_path, {EMPLOYMENT_RESET_DATE: "7-1"})
 
   assert default_valid_until(today=datetime.date(2026, 5, 1)) \
     == datetime.date(2026, 7, 1)
@@ -7619,21 +7749,14 @@ So the fixture serves both config keys, each backed by its own
 temporary directory, the contract one empty.
 <<test setup>>=
 @pytest.fixture
-def temp_employment_dir(monkeypatch):
+def temp_employment_dir(tmp_path):
   """Creates temporary employment record and contract stores."""
   with tempfile.TemporaryDirectory() as empdir, \
        tempfile.TemporaryDirectory() as contractsdir:
     employment_path = pathlib.Path(empdir)
-
-    def mock_config_get(key):
-      if key == "hr.employment.employment_dir":
-        return str(employment_path)
-      if key == "hr.amanuensis.contract_dir":
-        return str(contractsdir)
-      raise KeyError(f"Config key {key} not found")
-
-    import typerconf
-    monkeypatch.setattr(typerconf, "get", mock_config_get)
+    use_config(tmp_path,
+               {"hr.employment.employment_dir": str(employment_path),
+                "hr.amanuensis.contract_dir": str(contractsdir)})
 
     yield employment_path
 @
@@ -7779,23 +7902,34 @@ two-hour lab instead of our $3.75$, is a few minutes off without
 anything being wrong.
 A difference counts only when it is at least [[--tolerance]] hours,
 by default a quarter of an hour.
+
+The tolerance is an option built from its setting, as the work leader's is.
+The first date is not: [[--from]] is a date, which [[typer]] parses, and a
+mistyped date in the configuration would then be reported as a bad
+[[--from]], an option the user did not give.
+So the option has no default, and the command reads the setting when it is
+not given.
 <<argument and option definitions>>=
 MEDVIND_SINCE_CONFIG = "hr.medvind.since"
-DEFAULT_MEDVIND_SINCE = default(MEDVIND_SINCE_CONFIG, None)
+MEDVIND_SINCE = typerconf.setting(
+  MEDVIND_SINCE_CONFIG, type=period_date,
+  help="The first date (YYYY-MM-DD) of the totals that "
+       "nytid hr medvind deviations compares.",
+)
 medvind_since_opt = typer.Option(
   "--from",
   help="The first date (YYYY-MM-DD) of the totals compared, normally "
-       "when you started to use Medvind; without it, the start of the "
-       "period. " + config_hint(MEDVIND_SINCE_CONFIG),
+       "when you started to use Medvind; without it, "
+       + MEDVIND_SINCE.fallback_text() + ", else the start of the period.",
   formats=["%Y-%m-%d"])
 
 MEDVIND_TOLERANCE_CONFIG = "hr.medvind.tolerance"
-DEFAULT_MEDVIND_TOLERANCE = default(MEDVIND_TOLERANCE_CONFIG, 0.25,
-                                    cast=float)
-medvind_tolerance_opt = typer.Option(
-  "--tolerance",
-  help="The smallest difference, in hours, that counts as a deviation. "
-       + config_hint(MEDVIND_TOLERANCE_CONFIG))
+MEDVIND_TOLERANCE = typerconf.setting(
+  MEDVIND_TOLERANCE_CONFIG, type=float, default=0.25,
+  help="The smallest difference, in hours, that counts as a deviation.",
+)
+medvind_tolerance_opt = typer.Option("--tolerance",
+                                     **MEDVIND_TOLERANCE.opt_kwargs())
 @
 
 
@@ -7814,6 +7948,7 @@ comparison, so we return to it once we have seen them
 <<subcommands>>=
 @medvindcmds.medvindcli.command(name="deviations")
 def cli_medvind_deviations(
+    *,
     <<argument for matching courses>>,
     <<option for matching registers, default to mine>>,
     user_regex: Annotated[Optional[str], user_regex_opt] = None,
@@ -7822,10 +7957,8 @@ def cli_medvind_deviations(
     end: Annotated[Optional[datetime.datetime],
                    medvindcmds.to_opt] = None,
     plan: Annotated[Optional[str], medvindcmds.plan_opt] = None,
-    leader: Annotated[Optional[str],
-                      medvindcmds.leader_opt] = medvindcmds.DEFAULT_LEADER,
-    tolerance: Annotated[float,
-                         medvind_tolerance_opt] = DEFAULT_MEDVIND_TOLERANCE):
+    leader: Annotated[Optional[str], medvindcmds.leader_opt],
+    tolerance: Annotated[float, medvind_tolerance_opt]):
   """
   Lists the TAs whose hours reported in Medvind differ from what their
   hourly time sheets ask them to report (prep time included): user,
@@ -7890,25 +8023,26 @@ as copied names, so that the module's one reading of the clock,
 [[medvindcmds.today]], is the one a test fixes.
 <<let [[start]], [[end]] be the Medvind period>>=
 period_start, period_end = medvindcmds.default_period(
-  medvindcmds.today(), medvindcmds.DEFAULT_CUTOFF_DAY)
+  medvindcmds.today(), medvindcmds.CUTOFF_DAY.get_or_default())
 if start:
   start = start.date()
-elif DEFAULT_MEDVIND_SINCE:
-  <<let [[start]] be the configured [[hr.medvind.since]]>>
 else:
-  start = period_start
+  <<let [[start]] be the configured [[hr.medvind.since]]>>
+  start = start or period_start
 end = end.date() if end else period_end
 @
 
 A mistyped [[hr.medvind.since]] must not quietly shrink the comparison to
-a month, so we stop with an error naming the key.
+a month, so we stop with an error naming the key, which is the setting's
+error, rather than take the default as for other settings.
 <<let [[start]] be the configured [[hr.medvind.since]]>>=
 try:
-  start = datetime.date.fromisoformat(str(DEFAULT_MEDVIND_SINCE))
-except ValueError:
-  logging.error(f"{MEDVIND_SINCE_CONFIG} must be a date, YYYY-MM-DD, "
-                f"not {DEFAULT_MEDVIND_SINCE!r}.")
+  start = MEDVIND_SINCE.get()
+except typerconf.SettingError as err:
+  logging.error(err)
   raise typer.Exit(1)
+if start:
+  start = datetime.date.fromisoformat(start)
 <<imports>>=
 from typing import Optional
 @
@@ -8399,7 +8533,8 @@ otherwise, and a [[hr.medvind.since]] that is no date stops it instead of
 shrinking it to a month.
 We see the start in what the command asks [[booked_hourly_hours]] for.
 <<test functions>>=
-def test_cli_medvind_deviations_since(medvind_server, monkeypatch, caplog):
+def test_cli_medvind_deviations_since(medvind_server, monkeypatch, caplog,
+                                      tmp_path):
   from typer.testing import CliRunner
   from nytid.cli import cli as nytid_cli
   from nytid.cli import hr as hrcli
@@ -8415,13 +8550,13 @@ def test_cli_medvind_deviations_since(medvind_server, monkeypatch, caplog):
       "hr", "medvind", "deviations", "DD1301", "--leader", "Ada",
       "--to", "2026-09-30", *options])
 
-  monkeypatch.setattr(hrcli, "DEFAULT_MEDVIND_SINCE", "2026-06-01")
+  use_config(tmp_path, {MEDVIND_SINCE_CONFIG: "2026-06-01"})
   assert deviations().exit_code == 0
   assert deviations("--from", "2026-08-01").exit_code == 0
   assert asked == [(datetime.date(2026, 6, 1), datetime.date(2026, 9, 30)),
                    (datetime.date(2026, 8, 1), datetime.date(2026, 9, 30))]
 
-  monkeypatch.setattr(hrcli, "DEFAULT_MEDVIND_SINCE", "June")
+  use_config(tmp_path, {MEDVIND_SINCE_CONFIG: "June"})
   assert deviations().exit_code == 1
   assert "hr.medvind.since" in caplog.text
 @
@@ -8715,26 +8850,44 @@ import pytest
 
 import nytid.signup.hr
 import nytid.signup.sheets
+import typerconf
 @
 
 \subsection{Test setup}
 
+Many tests need the directories of the contracts, time sheets or employment
+records to be ones of their own.
+The commands read them from the configuration, so a test gives the commands a
+configuration file of its own, holding those keys.
+[[typerconf]] reads the file that [[set_conf_file]] names, and the suite
+names its sandbox again after every test (\cref{sec:isolating-the-config}),
+so the file is the test's for exactly as long as the test runs.
+We put the file in a directory of its own, since the contracts' directory
+is often the test's own directory too, and the commands read every
+[[.json]] file there as a contract.
+<<test setup>>=
+def use_config(directory, values):
+  """
+  Makes typerconf use a new config file in `directory`/config, holding
+  `values`, a mapping of keys to values, for the rest of the test.
+  A second call with the same `directory` adds to the file.
+  """
+  conf_dir = pathlib.Path(directory) / "config"
+  conf_dir.mkdir(exist_ok=True)
+  typerconf.set_conf_file(str(conf_dir / "config.json"))
+  for key, value in values.items():
+    typerconf.set(key, value)
+@
+
 We create temporary contract files for testing and configure the contract directory.
 <<test setup>>=
 @pytest.fixture
-def temp_contracts_dir(monkeypatch):
+def temp_contracts_dir(tmp_path):
   """Creates a temporary directory with test contracts."""
   with tempfile.TemporaryDirectory() as tmpdir:
     contracts_path = pathlib.Path(tmpdir)
-    
-    # Mock the config to return our temp directory
-    def mock_config_get(key):
-      if key == "hr.amanuensis.contract_dir":
-        return str(contracts_path)
-      raise KeyError(f"Config key {key} not found")
-    
-    import typerconf
-    monkeypatch.setattr(typerconf, "get", mock_config_get)
+    use_config(tmp_path,
+               {"hr.amanuensis.contract_dir": str(contracts_path)})
     
     # Create test contracts
     # Alice: contract in period 1 (Aug-Oct 2025)
