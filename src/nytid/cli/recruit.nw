@@ -359,6 +359,34 @@ def test_add_to_pool_merges_a_second_addition():
   }
 @
 
+\subsection{One name per student}
+
+The merge (\cref{cli.recruit.candidates}) joins the records of a student
+by their username, so a student must have one.
+A KTH student can be given as [[stud1]] or as [[stud1@kth.se]], and both
+reach the same student in Canvas, but as keys they are two students, who
+would get two mails.
+So we store the bare username, as nytid does for TAs elsewhere, and keep
+the domain only for students outside KTH, for whom it is part of the
+name.
+<<helper functions>>=
+def normalize_username(username):
+  """Return `username` as we store it: without spaces and @kth.se."""
+  username = username.strip()
+  if username.endswith(KTH_DOMAIN):
+    username = username[:-len(KTH_DOMAIN)]
+  return username
+<<constants>>=
+KTH_DOMAIN = "@kth.se"
+@
+
+<<test functions>>=
+def test_normalize_username():
+  assert normalize_username(" stud1@kth.se") == "stud1"
+  assert normalize_username("stud1") == "stud1"
+  assert normalize_username("x@example.com") == "x@example.com"
+@
+
 \subsection{The [[recommend]] command}
 
 A teacher usually recommends a handful of students at the same time, at
@@ -374,7 +402,7 @@ def recommend(course: Annotated[str, course_arg],
   """
   data_root = course_data(course, register)
   data = load_recruitment(data_root)
-  for user in users:
+  for user in map(normalize_username, users):
     <<warn if [[user]] isn't a student of [[course]]>>
     add_to_pool(data, user, RECOMMENDED, note)
   save_recruitment(data_root, data)
@@ -440,8 +468,8 @@ def test_recommend_records_students(register, canvas, caplog):
   canvas[("stud1", "prgi24")] = CanvasStudent("stud1@kth.se", "One, Stud")
 
   result = runner.invoke(cli, ["recommend", "prgi24", "-u", "stud1",
-                               "-u", "stud2", "--note", "Explains well",
-                               "-r", register])
+                               "-u", "stud2@kth.se",
+                               "--note", "Explains well", "-r", register])
 
   assert result.exit_code == 0, result.output
   data = load_recruitment(courseutils.get_course_data("prgi24", register))
@@ -462,6 +490,11 @@ environment, as the other commands that act for the user do
 A course they cannot write to gets an error and leaves the other courses
 untouched, since one course we cannot reach is no reason to skip the
 rest.
+
+This limits who can use the command: the student must find the course
+in their own registers and be allowed to write its data, as a TA of the
+course is, and their login name must be their KTH username.
+A student who is neither mails the teacher instead, who recommends them.
 <<subcommands>>=
 @cli.command(name="add-interest")
 def add_interest(courses: Annotated[list[str], courses_arg],
@@ -470,7 +503,7 @@ def add_interest(courses: Annotated[list[str], courses_arg],
   Records that you are interested in being a TA, in the pools of the
   `courses` that you have taken.
   """
-  user = get_default_username()
+  user = normalize_username(get_default_username())
   failed = False
   for course in courses:
     try:
@@ -523,7 +556,7 @@ def rm(course: Annotated[str, course_arg],
   """
   data_root = course_data(course, register)
   data = load_recruitment(data_root)
-  for user in users:
+  for user in map(normalize_username, users):
     if data["pool"].pop(user, None) is None:
       logging.warning(f"{user} isn't in the pool of {course}")
   save_recruitment(data_root, data)
@@ -744,7 +777,9 @@ in the target's round:
 \item[candidate] we haven't mailed them for this course yet;
 \item[contacted] we have mailed them, but they haven't answered;
 \item[declined] they don't want to be TAs in this course;
-\item[hired] they are, or will be.
+\item[hired] they are, or will be;
+\item[withdrawn] they don't want to hear from us again, about any
+  course.
 \end{description}
 The status belongs to the round, not to the student: a student who
 declines this year may say yes next year, which is why it is stored in
@@ -756,13 +791,43 @@ class Status(str, enum.Enum):
   contacted = "contacted"
   declined = "declined"
   hired = "hired"
+  withdrawn = "withdrawn"
 <<imports>>=
 import enum
+@
+
+The exception is [[withdrawn]], which is about the student.
+A student who asks never to be mailed again would otherwise have to be
+removed from the pool of every course they took, and those are the
+courses we may only be able to read.
+Instead we record it in the round of the course we recruit for, which
+we can write, and the merge carries it to every later round: a
+candidate who has withdrawn in any round has withdrawn in all.
+That is the merge doing for the student what it does for the notes,
+whoever recorded them.
 <<candidate methods>>=
 def status(self, target):
-  """Return the candidate's Status in the round of `target`."""
+  """Return the candidate's Status in the round of `target`.
+
+  A candidate who has withdrawn in any round has withdrawn in all.
+  """
+  if any(record.get("status") == Status.withdrawn
+         for record in self.rounds.values()):
+    return Status.withdrawn
   record = self.rounds.get(target, {})
   return Status(record.get("status", Status.candidate))
+@
+
+<<test functions>>=
+def test_status_is_per_round_except_withdrawn():
+  candidate = Candidate("stud1", rounds={"prgi26": {"status": "declined"}})
+  assert candidate.status("prgi26") == Status.declined
+  assert candidate.status("prgi27") == Status.candidate
+
+  candidate.rounds["prgm26"] = {"status": "withdrawn"}
+  assert candidate.status("prgi27") == Status.withdrawn
+  assert candidate.history("prgi27") \
+    == "prgi26: declined, prgm26: withdrawn"
 @
 
 The rounds of other courses are history, which the teacher wants to see
@@ -839,11 +904,38 @@ def test_find_candidates_reads_the_related_courses(register, canvas):
   assert candidates["stud1"].courses == ["prgi24", "prgm24"]
 @
 
+A course whose data we may not read is left out with a warning, and
+the other courses' candidates remain.
+We take away our own read permission on the course's data directory,
+which is what a colleague's course looks like to us.
+<<test functions>>=
+def test_find_candidates_skips_an_unreadable_course(register, canvas,
+                                                    caplog):
+  new_course("prgi27", "DD1310", ["DD1311"])
+  new_course("prgi24", "DD1310")
+  new_course("prgm24", "DD1311")
+  runner.invoke(cli, ["recommend", "prgi24", "-u", "stud1", "-r", register])
+  runner.invoke(cli, ["recommend", "prgm24", "-u", "stud2", "-r", register])
+  data_dir = courseutils.get_course_data("prgm24", register).path
+  data_dir.chmod(0)
+  try:
+    candidates, _ = find_candidates("prgi27", register, register)
+  finally:
+    data_dir.chmod(0o755)
+
+  assert set(candidates) == {"stud1"}
+  assert "prgm24" in caplog.text
+@
+
 \subsection{Selecting candidates}
 
 Both [[list]] and [[send]] take the same options to narrow the
 candidates down: [[--from]] for the courses, a username regex
 [[--user]] for the students, and the registers to search.
+The regex must match the whole username.
+The other commands take exact usernames with the same [[-u]], so
+[[send -u stud1]] reads as \enquote{mail stud1}, and a regex that also
+matched the start of [[stud10]] would mail one student too many.
 <<argument and option definitions>>=
 target_arg = typer.Argument(help="The course to recruit TAs for.",
                             autocompletion=coursescli.complete_course_name)
@@ -852,7 +944,8 @@ from_option = typer.Option("--from",
                                 "recruit from, instead of those with the "
                                 "target's code or related codes.")
 user_regex_option = typer.Option("-u", "--user",
-                                 help="Regex for the usernames to include.")
+                                 help="Regex matching the whole usernames "
+                                      "to include.")
 registers_option = typer.Option(help="Regex for the registers to search "
                                      "for courses to recruit from.",
                                 autocompletion=coursescli.registers_regex)
@@ -875,7 +968,7 @@ def selected_candidates(target, register, registers, from_regex,
     sys.exit(1)
   pattern = re.compile(user_regex)
   return [candidate for username, candidate in sorted(candidates.items())
-          if pattern.match(username)]
+          if pattern.fullmatch(username)]
 @
 
 \subsection{The [[list]] command}
@@ -883,8 +976,8 @@ def selected_candidates(target, register, registers, from_regex,
 [[list]] shows the candidates for a course, with what we need to decide
 whom to mail and how: the courses they took, why they are candidates,
 their status in this round and what happened in other rounds.
-Candidates who have declined or been hired are done with for this
-round, so we leave them out unless [[--all]] is given.
+Candidates who have declined, been hired or withdrawn are done with
+for this round, so we leave them out unless [[--all]] is given.
 <<subcommands>>=
 @cli.command(name="list")
 def list_cmd(target: Annotated[str, target_arg],
@@ -909,8 +1002,8 @@ def list_cmd(target: Annotated[str, target_arg],
   print_rows(["Username", "Courses", "Sources", "Status", "Earlier rounds",
               "Notes"], rows)
 <<argument and option definitions>>=
-all_option = typer.Option(help="Include the candidates who have declined "
-                               "or been hired.")
+all_option = typer.Option(help="Include the candidates who have declined, "
+                               "been hired or withdrawn.")
 <<constants>>=
 OPEN_STATUSES = {Status.candidate, Status.contacted}
 <<imports>>=
@@ -954,7 +1047,9 @@ def test_list_requires_related_codes(register, caplog):
 \subsection{The [[status]] command}
 
 When a candidate answers, we record it in the target's round.
-Setting the status back to [[candidate]] makes [[send]] mail them again.
+Setting the status back to [[candidate]] makes [[send]] mail them again,
+whereas [[withdrawn]] keeps every later [[send]] from mailing them, for
+any course.
 <<subcommands>>=
 @cli.command()
 def status(target: Annotated[str, target_arg],
@@ -966,7 +1061,7 @@ def status(target: Annotated[str, target_arg],
   """
   data_root = course_data(target, register)
   data = load_recruitment(data_root)
-  for user in users:
+  for user in map(normalize_username, users):
     record = data["round"].setdefault(user, {"contacted": []})
     record["status"] = set.value
   save_recruitment(data_root, data)
@@ -1016,15 +1111,29 @@ as the student's results with [[canvaslms]].
 We run the command with [[sh]], so that pipes and quoting work as the
 user expects.
 
-The fields are filled in in the command too, before it runs.
-There the field's value is quoted for the shell, since a value is not
-shell code and must not run as such: a name like \enquote{O'Brien}
-would otherwise break the quoting of the command around it.
-A dollar sign that isn't a field is left to the shell, so [[$HOME]] works
-in a command, whereas it is an error in the text.
+The fields are available in the command too, but there the shell
+expands them, not we: we pass them to the command as environment
+variables, so [[${username}]] in a command is the shell's own variable
+expansion.
+Contrast this with substituting the values into the command's text before
+it runs.
+A value is not shell code, but substituted text is parsed as code: a
+name like \enquote{O'Brien} would break the quoting of the command
+around it, and a value containing [[$(...)]] would run.
+Quoting each value for the shell only helps where the field stands
+unquoted; inside double quotes, as in [[$(echo "Hi ${first_name}")]],
+the quotes we added would show up in the output.
+The shell never parses the value of a variable as code, so the
+environment is safe wherever the field stands, and the user quotes the
+fields as they would any shell variable.
+The same goes for the rest of the command: no dollar sign in it is ours,
+so [[$HOME]] works there, whereas it is an error in the text.
 
 A failing command stops the mail of that student rather than leaving a
 hole in it, for the same reason as a missing field.
+The commands run in a dry run too, since their output is part of the
+mail that the dry run shows; a template should therefore only run
+commands that read.
 
 To find the commands we scan the text for [[$(]] and count the
 parentheses to the matching [[)]], so that a command can itself contain
@@ -1032,6 +1141,10 @@ parentheses, as in [[$(echo $(date))]].
 A regular expression cannot match nested parentheses, which is why we
 scan; [[$$(]] is an escaped dollar sign followed by a parenthesis, not a
 command, so we skip escaped dollar signs.
+We don't parse the shell's quoting, though, so a parenthesis inside
+quotes in a command counts too: [[$(echo ")")]] ends at the first
+[[)]].
+A command that needs one can be put in a script.
 <<helper functions>>=
 def split_commands(text):
   """Split `text` into text and the commands written $(command).
@@ -1075,8 +1188,8 @@ def test_split_commands_handles_nesting_and_escapes():
     split_commands("a $(echo b")
 @
 
-With the parts, filling in is a matter of substituting the fields in
-each, quoted in the commands, and running the commands.
+With the parts, filling in is a matter of substituting the fields in the
+text and running the commands with the fields in their environment.
 Like the shell, we drop the trailing newlines of a command's output, so
 that [[$(date)]] fits in a sentence.
 <<helper functions>>=
@@ -1086,42 +1199,50 @@ def fill_in(template, fields):
   Raises KeyError for an unknown field, ValueError for a malformed
   template and RuntimeError for a failing command.
   """
-  quoted = {name: shlex.quote(value) for name, value in fields.items()}
   filled = []
   for kind, part in split_commands(template):
     if kind == "text":
       filled.append(string.Template(part).substitute(fields))
     else:
-      command = string.Template(part).safe_substitute(quoted)
-      filled.append(run_template_command(command))
+      filled.append(run_template_command(part, fields))
   return "".join(filled)
 
 
-def run_template_command(command):
-  """Return the output of the shell `command`, without trailing newlines."""
+def run_template_command(command, fields):
+  """Return the output of the shell `command`, without trailing newlines.
+
+  The `fields` are set as environment variables of the command.
+  """
   result = subprocess.run(["sh", "-c", command],
+                          env=os.environ | fields,
                           capture_output=True, text=True)
   if result.returncode != 0:
     raise RuntimeError(f"`{command}` failed: {result.stderr.strip()}")
   return result.stdout.rstrip("\n")
 <<imports>>=
+import os
 import shlex
 import string
 import subprocess
 @
 
-We check the fields, a real command with a field in it, the quoting of
-a value that would break out of it, and the errors.
+We check the fields, a real command with a field in it, and a value
+that tries to break out of the command, unquoted, in double quotes and
+as a command substitution; then the errors.
 <<test functions>>=
 def test_fill_in_fields_and_commands(tmp_path):
   canary = tmp_path / "canary"
-  fields = {"first_name": f"O'Brien; touch {canary}", "target": "prgi27"}
+  fields = {"first_name": f"O'Brien; $(touch {canary}) `touch {canary}`",
+            "target": "prgi27"}
 
   text = fill_in("Hi ${first_name}, $$5 in $(echo ${target} | tr a-z A-Z)!",
                  fields)
 
-  assert text == f"Hi O'Brien; touch {canary}, $5 in PRGI27!"
+  assert text == f"Hi {fields['first_name']}, $5 in PRGI27!"
+  assert fill_in('$(echo "${first_name}")', fields) == fields["first_name"]
   assert fill_in("$(echo ${first_name})", fields) == fields["first_name"]
+  assert fill_in('$(echo "Hi $first_name")', fields) \
+    == "Hi " + fields["first_name"]
   assert not canary.exists()
   with pytest.raises(KeyError):
     fill_in("Hi ${name}", fields)
@@ -1136,29 +1257,52 @@ We only need two headers, so we parse them ourselves rather than with
 Python's [[email]] package, which would also accept continuation lines
 and encodings that we would then have to pass on to the mail command.
 A mail needs a recipient and a subject; without them it cannot be sent.
+
+What we must not do is guess.
+A template whose empty line after the headers is missing would make the
+whole text the head, and the mail would go out with an empty body; a
+[[Cc]] header that we don't pass on would go unnoticed until someone
+wonders why they never got a copy.
+So every line before the empty line must be one of our two headers, and
+anything else is an error.
+Templates written on Windows end their lines with CRLF, which would hide
+the empty line, so we normalise the line endings first.
 <<helper functions>>=
 def parse_mail(text):
   """Return the recipient, subject and body of the mail `text`.
 
-  Raises ValueError if the mail lacks a To or Subject header.
+  The headers are To and Subject, followed by an empty line.  Raises
+  ValueError for a missing or unknown header.
   """
+  text = text.replace("\r\n", "\n")
   head, _, body = text.partition("\n\n")
   headers = {}
   for line in head.splitlines():
-    name, _, value = line.partition(":")
-    headers[name.strip().lower()] = value.strip()
+    name, colon, value = line.partition(":")
+    name = name.strip().lower()
+    if not colon or name not in MAIL_HEADERS:
+      raise ValueError(f"{line!r} is not a To or Subject header; "
+                       f"the headers must end with an empty line")
+    headers[name] = value.strip()
   try:
     return headers["to"], headers["subject"], body
   except KeyError as err:
     raise ValueError(f"The mail has no {err} header")
+<<constants>>=
+MAIL_HEADERS = {"to", "subject"}
 @
 
 <<test functions>>=
 def test_parse_mail():
   to, subject, body = parse_mail("To: a@b.se\nSubject: TA?\n\nHi\n\nBye\n")
   assert (to, subject, body) == ("a@b.se", "TA?", "Hi\n\nBye\n")
-  with pytest.raises(ValueError):
-    parse_mail("Subject: TA?\n\nHi\n")
+  assert parse_mail("To: a@b.se\r\nSubject: TA?\r\n\r\nHi\r\n") \
+    == ("a@b.se", "TA?", "Hi\n")
+  for mail in ["Subject: TA?\n\nHi\n",
+               "To: a@b.se\nSubject: TA?\nHi\n",
+               "To: a@b.se\nCc: c@b.se\nSubject: TA?\n\nHi\n"]:
+    with pytest.raises(ValueError):
+      parse_mail(mail)
 @
 
 \subsection{Looking up the student}%
@@ -1337,7 +1481,8 @@ def record_contact(data_root, username, today=None):
 [[send]] mails the candidates for a course whom we haven't mailed for it
 yet.
 Those we have mailed but who haven't answered get a mail only with
-[[--again]], a reminder; those who have declined or been hired get none.
+[[--again]], a reminder; those who have declined, been hired or
+withdrawn get none.
 <<subcommands>>=
 @cli.command()
 def send(target: Annotated[str, target_arg],
@@ -1357,6 +1502,8 @@ def send(target: Annotated[str, target_arg],
                                    from_regex, user_regex)
   to_mail = {Status.candidate} | ({Status.contacted} if again else set())
   target_root = course_data(target, register)
+  if not dry_run:
+    <<stop unless we can record contacts in [[target_root]]>>
   failed = False
   for candidate in candidates:
     if candidate.status(target) not in to_mail:
@@ -1380,6 +1527,19 @@ dry_run_option = typer.Option(help="Print the mails instead of sending "
 import pathlib
 @
 
+Recording a contact is what keeps the next [[send]] from mailing the
+same student again, so a mail that we cannot record must not be sent.
+We find out before the first mail rather than after it: writing the
+round back unchanged fails exactly when recording would.
+<<stop unless we can record contacts in [[target_root]]>>=
+try:
+  save_recruitment(target_root, load_recruitment(target_root))
+except OSError as err:
+  logging.error(f"Can't record the mails in {target}'s data, "
+                f"so none are sent: {err}")
+  sys.exit(1)
+@
+
 For each candidate we write the mail, let the user edit it if they want
 to, and send or print it.
 A candidate whose mail we cannot write or send gets an error, and we go
@@ -1387,6 +1547,11 @@ on with the others: one student missing from Canvas is no reason not to
 mail the rest.
 The exit status says that something failed, for the user who runs this
 from a script.
+The errors include [[OSError]], which a mail command that isn't
+installed raises.
+The editor is the exception: an editor that exits with an error---Vim's
+[[:cq]]---is the user's way of stopping the whole run, so we let its
+[[typer.Exit]] through, although it is a [[RuntimeError]] too.
 <<write and send the mail to [[candidate]]>>=
 try:
   mail = candidate_mail(candidate, target, template_text)
@@ -1398,7 +1563,9 @@ try:
   else:
     send_mail(to, subject, body)
     record_contact(target_root, candidate.username)
-except (ValueError, KeyError, RuntimeError) as err:
+except typer.Exit:
+  raise
+except (ValueError, KeyError, RuntimeError, OSError) as err:
   logging.error(f"Can't mail {candidate.username}: {err}")
   failed = True
 <<constants>>=
@@ -1557,4 +1724,69 @@ def test_send_skips_a_student_missing_in_canvas(recruiting, canvas):
 
   assert result.exit_code == 1
   assert [args[-1] for args, _ in sent_mails(sent)] == ["stud1@kth.se"]
+@
+
+[[--user]] selects whole usernames, so [[stud1]] does not select
+[[stud10]] as well.
+<<test functions>>=
+def test_send_user_matches_whole_usernames(recruiting, canvas):
+  sent, template = recruiting
+  canvas[("stud10", "prgi24")] = CanvasStudent("stud10@kth.se", "Ten, Stud")
+  runner.invoke(cli, ["recommend", "prgi24", "-u", "stud10",
+                      "-r", REGISTER])
+
+  result = runner.invoke(cli, send_args(template, "-u", "stud1"))
+
+  assert result.exit_code == 0, result.output
+  assert [args[-1] for args, _ in sent_mails(sent)] == ["stud1@kth.se"]
+@
+
+A student is looked up in each of their courses until Canvas knows
+them, so a student whom Canvas doesn't find in their first course is
+still mailed.
+<<test functions>>=
+def test_send_looks_in_all_the_students_courses(recruiting, canvas):
+  sent, template = recruiting
+  student = canvas.pop(("stud1", "prgi24"))
+  canvas[("stud1", "prgm24")] = student
+
+  result = runner.invoke(cli, send_args(template, "-u", "stud1"))
+
+  assert result.exit_code == 0, result.output
+  assert [args[-1] for args, _ in sent_mails(sent)] == ["stud1@kth.se"]
+@
+
+A course whose data we cannot write gets no mails at all, since we
+could not record them.
+<<test functions>>=
+def test_send_refuses_when_the_round_cannot_be_recorded(recruiting):
+  sent, template = recruiting
+  data_dir = courseutils.get_course_data("prgi27", REGISTER).path
+  data_dir.mkdir(parents=True, exist_ok=True)
+  data_dir.chmod(0o555)
+  try:
+    result = runner.invoke(cli, send_args(template))
+  finally:
+    data_dir.chmod(0o755)
+
+  assert result.exit_code == 1
+  assert sent_mails(sent) == []
+@
+
+An editor that exits with an error stops the whole run, not only the
+mail of one student.
+<<test functions>>=
+def test_send_edit_stops_when_the_editor_fails(recruiting, tmp_path,
+                                               monkeypatch, caplog):
+  sent, template = recruiting
+  editor = tmp_path / "editor.sh"
+  editor.write_text("#!/bin/sh\nexit 1\n")
+  editor.chmod(0o755)
+  monkeypatch.setenv("EDITOR", str(editor))
+
+  result = runner.invoke(cli, send_args(template, "--edit"))
+
+  assert result.exit_code == 1
+  assert sent_mails(sent) == []
+  assert "Can't mail" not in caplog.text
 @
