@@ -5,6 +5,7 @@ MODULES+=	rooms.py rooms.tex
 MODULES+=	labels.py labels.tex
 MODULES+=	output.py output.tex
 MODULES+=	workweek.py workweek.tex
+MODULES+=	editor.py editor.tex
 
 .PHONY: all
 all: ${MODULES}
