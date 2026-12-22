@@ -88,8 +88,7 @@ nytid hr medvind deviations "(datintro|prg[im])" --leader 'Ada Lärare'
 nytid hr medvind deviations "(datintro|prg[im])" --user 'tolva$'
 ```
 
-### `recruit` — find next year's TAs among this year's students
-
+The `hr recruit` commands find next year's TAs among this year's students.
 Recommend promising students in the pool of the course they take, and record
 the students who say they would like to be TAs. When a course needs TAs, list
 the candidates from the courses with its code or one of its related codes, and
@@ -97,12 +96,12 @@ mail each of them personally: one template filled in with their first name,
 courses and the output of commands, sent as it is or edited per student first.
 
 ```bash
-nytid recruit recommend prgi24 -u stud1 -u stud2 --note "Explains well"
-nytid recruit add-interest prgi24 -u stud3 --note "Asked after the lab"
-nytid recruit list prgi27
-nytid recruit send prgi27 -t mail.txt --dry-run
-nytid recruit send prgi27 -t mail.txt --edit
-nytid recruit status prgi27 -u stud2 --set declined
+nytid hr recruit recommend prgi24 -u stud1 -u stud2 --note "Explains well"
+nytid hr recruit add-interest prgi24 -u stud3 --note "Asked after the lab"
+nytid hr recruit list prgi27
+nytid hr recruit send prgi27 -t mail.txt --dry-run
+nytid hr recruit send prgi27 -t mail.txt --edit
+nytid hr recruit status prgi27 -u stud2 --set declined
 ```
 
 ### `track` — track time on activities
