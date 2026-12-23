@@ -1,8 +1,8 @@
 # nytid
 
 A CLI and library for managing TA bookings, course schedules, sign-up sheets,
-employment contracts, the hours TAs report in Medvind, time tracking, and task
-management. Every interactive
+employment contracts, the hours TAs report in Medvind, TA recruitment, time
+tracking, and task management. Every interactive
 workflow has a scriptable equivalent, so repetitive tasks can be handed off to
 Cron or AI agents.
 
@@ -86,6 +86,22 @@ nytid hr medvind hours --leader 'Ada Lärare' --no-attested
 nytid hr medvind hours --ta 'Tolvan' --comment DD1301 --from 2026-09-01 --to 2026-09-30
 nytid hr medvind deviations "(datintro|prg[im])" --leader 'Ada Lärare'
 nytid hr medvind deviations "(datintro|prg[im])" --user 'tolva$'
+```
+
+The `hr recruit` commands find next year's TAs among this year's students.
+Recommend promising students in the pool of the course they take, and record
+the students who say they would like to be TAs. When a course needs TAs, list
+the candidates from the courses with its code or one of its related codes, and
+mail each of them personally: one template filled in with their first name,
+courses and the output of commands, sent as it is or edited per student first.
+
+```bash
+nytid hr recruit recommend prgi24 -u stud1 -u stud2 --note "Explains well"
+nytid hr recruit add-interest prgi24 -u stud3 --note "Asked after the lab"
+nytid hr recruit list prgi27
+nytid hr recruit send prgi27 -t mail.txt --dry-run
+nytid hr recruit send prgi27 -t mail.txt --edit
+nytid hr recruit status prgi27 -u stud2 --set declined
 ```
 
 ### `track` — track time on activities
